@@ -20,10 +20,10 @@ use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "remoti-agent", version, about = "Remoti native agent")]
+#[command(name = "remoti-agent", version, about = "Frek Remote native agent")]
 struct Cli {
     /// Signaling server WebSocket URL.
-    #[arg(long, env = "REMOTI_SIGNALING_URL", default_value = "wss://signal.remoti.app/ws")]
+    #[arg(long, env = "REMOTI_SIGNALING_URL", default_value = "wss://signal.frek.org/ws")]
     signaling: String,
     /// Extra STUN servers (host:port); signaling advertises its own as well.
     #[arg(long = "stun", env = "REMOTI_STUN", value_delimiter = ',')]

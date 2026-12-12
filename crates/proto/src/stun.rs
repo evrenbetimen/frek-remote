@@ -1,5 +1,5 @@
 //! Minimal RFC 8489 (STUN) Binding codec: enough for server-reflexive address
-//! discovery against Remoti's own responder or any public STUN server.
+//! discovery against Frek Remote's own responder or any public STUN server.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
