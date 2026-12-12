@@ -184,7 +184,7 @@ impl SckCapturer {
             Ok(Err(e)) => {
                 warn!(error = %e, "ScreenCaptureKit refused shareable content");
                 return Err(CaptureError::PermissionDenied(
-                    "grant Screen Recording to Remoti in System Settings > Privacy & Security",
+                    "grant Screen Recording to Frek Remote in System Settings > Privacy & Security",
                 ));
             }
             Err(_) => return Err(CaptureError::Os("ScreenCaptureKit did not answer".into())),

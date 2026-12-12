@@ -9,10 +9,14 @@ import type { SetSignalingResult, SignalingSettings, UiCommand, UiEvent, VideoAc
 import { AgentProcess, type AgentVideo, resolveAgentBinary } from './agent';
 import { loadSettings, normalizeSignalingUrl, saveSettings, settingsFile } from './settings';
 
+// Electron derives the userData directory from productName. Keep the pre-rebrand
+// directory so an existing install's saved server address survives the rename.
+app.setPath('userData', path.join(app.getPath('appData'), 'Remoti'));
+
 /** Video packets sent to the renderer but not yet acknowledged. */
 const MAX_UNACKED_FRAMES = 6;
 /** Used when the user has not saved a server address in the app. */
-const DEFAULT_SIGNALING_URL = process.env.REMOTI_SIGNALING_URL ?? 'wss://signal.remoti.app/ws';
+const DEFAULT_SIGNALING_URL = process.env.REMOTI_SIGNALING_URL ?? 'wss://signal.frek.org/ws';
 
 let win: BrowserWindow | null = null;
 let videoPort: MessagePortMain | null = null;
@@ -99,7 +103,7 @@ function createWindow(): void {
     minWidth: 900,
     minHeight: 600,
     backgroundColor: '#0b0d12',
-    title: 'Remoti',
+    title: 'Frek Remote',
     show: false,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

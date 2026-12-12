@@ -30,7 +30,7 @@ impl CgEventInjector {
     pub fn new() -> Result<Self, InjectError> {
         if !accessibility_trusted() {
             return Err(InjectError::PermissionDenied(
-                "grant Accessibility to Remoti in System Settings > Privacy & Security",
+                "grant Accessibility to Frek Remote in System Settings > Privacy & Security",
             ));
         }
         Ok(Self { position: CGPoint::new(0.0, 0.0), held: Vec::new() })

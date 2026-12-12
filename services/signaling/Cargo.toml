@@ -1,6 +1,6 @@
 [package]
 name = "remoti-signaling"
-description = "Remoti signaling, STUN responder and blind relay (Axum)"
+description = "Frek Remote signaling, STUN responder and blind relay (Axum)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

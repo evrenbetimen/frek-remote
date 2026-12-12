@@ -35,7 +35,7 @@ impl CgCapturer {
     pub fn new() -> Result<Self, CaptureError> {
         if !preflight_permission() {
             return Err(CaptureError::PermissionDenied(
-                "grant Screen Recording to Remoti in System Settings > Privacy & Security",
+                "grant Screen Recording to Frek Remote in System Settings > Privacy & Security",
             ));
         }
         Ok(Self { display: CGDisplay::main(), interval: Duration::from_micros(16_667), last: None })
