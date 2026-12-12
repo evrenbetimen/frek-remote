@@ -173,8 +173,8 @@ async fn attempt(
     let mut route = ctx.router.register(session.clone());
 
     let connecting = async {
-        let socket = network::bind_udp(ctx.udp_port).await.map_err(|_| AttemptError::Unreachable)?;
-        let candidates = network::gather_candidates(&socket, &ctx.stun, rng).await;
+        let sockets = network::bind_udp(ctx.udp_port).await.map_err(|_| AttemptError::Unreachable)?;
+        let candidates = network::gather_candidates(&sockets, &ctx.stun, rng).await;
         let caps = Capabilities { codecs: ctx.codecs.clone(), max_width: 7680, max_height: 4320, max_fps: 120 };
         let (hs, offer) = ViewerHandshake::start(
             rng,
@@ -219,7 +219,7 @@ async fn attempt(
         let direct = if ctx.force_relay {
             Err(network::NetworkError::Unreachable)
         } else {
-            network::connect_viewer(socket, &answer.candidates, cert, QUIC_WAIT).await
+            network::connect_viewer(sockets, &answer.candidates, cert, QUIC_WAIT).await
         };
         let raw = match direct {
             Ok(link) => link,

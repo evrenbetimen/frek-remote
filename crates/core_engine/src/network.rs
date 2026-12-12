@@ -20,14 +20,16 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
-use futures_util::stream::FuturesUnordered;
+use futures_util::Stream;
+use futures_util::stream::{self, FuturesUnordered};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
 use remoti_proto::MAX_MESSAGE_BYTES;
-use remoti_proto::peer::{Candidate, CandidateKind};
+use remoti_proto::peer::{Candidate, CandidateKind, Family};
 use remoti_proto::stun;
 use remoti_proto::wire::Channel;
 use ring::digest::{SHA256, digest};
@@ -36,6 +38,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use socket2::{Domain, Protocol as SocketProtocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::time::{interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -125,13 +128,57 @@ fn transport_config() -> Arc<TransportConfig> {
     Arc::new(t)
 }
 
-/// Binds the UDP socket used for STUN, punching and QUIC.
-pub async fn bind_udp(port: u16) -> Result<UdpSocket, NetworkError> {
-    Ok(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await?)
+/// UDP sockets for gathering, punching and QUIC, one per address family.
+///
+/// Two real sockets rather than one dual-stack socket: a dual-stack socket
+/// presents IPv4 peers as `::ffff:a.b.c.d`, and quinn on such a socket completes
+/// the TLS handshake but never delivers 1-RTT data to the server on macOS. A
+/// v6-only socket behaves correctly.
+pub struct Sockets {
+    pub v4: Option<UdpSocket>,
+    pub v6: Option<UdpSocket>,
 }
 
-/// Normalizes an address observed by STUN into the family it really belongs
-/// to, so `::ffff:a.b.c.d` is not advertised as IPv6.
+impl Sockets {
+    fn iter(&self) -> impl Iterator<Item = (Family, &UdpSocket)> {
+        [(Family::V4, self.v4.as_ref()), (Family::V6, self.v6.as_ref())]
+            .into_iter()
+            .filter_map(|(family, socket)| socket.map(|s| (family, s)))
+    }
+
+    pub fn families(&self) -> Vec<Family> {
+        self.iter().map(|(family, _)| family).collect()
+    }
+}
+
+/// Binds one socket per available address family, preferring the same port so a
+/// peer only has to remember one port number per session.
+pub async fn bind_udp(port: u16) -> Result<Sockets, NetworkError> {
+    let v4 = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await?;
+    let v4_port = v4.local_addr().map(|a| a.port()).unwrap_or(port);
+    // A failure here only means this host has no usable IPv6.
+    let v6 = match bind_v6(v4_port) {
+        Ok(socket) => Some(socket),
+        Err(e) => {
+            debug!(error = %e, "no ipv6 udp socket; running IPv4 only");
+            None
+        }
+    };
+    Ok(Sockets { v4: Some(v4), v6 })
+}
+
+/// A v6-only socket, so IPv4 traffic stays on the IPv4 socket and never reaches
+/// quinn with a mapped source address.
+fn bind_v6(port: u16) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(SocketProtocol::UDP))?;
+    socket.set_only_v6(true)?;
+    socket.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
+/// Normalizes an address observed by STUN into the family it really belongs to,
+/// so `::ffff:a.b.c.d` is not advertised as IPv6.
 fn wire_addr(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V6(a) => {
@@ -153,10 +200,18 @@ fn primary_local_ip(probe: IpAddr) -> Option<IpAddr> {
     s.local_addr().ok().map(|a| wire_addr(a).ip()).filter(|ip| !ip.is_unspecified())
 }
 
-/// Local addresses we can advertise.
-fn local_ips() -> Vec<IpAddr> {
-    // Documentation probe: only used for a route lookup, never sent to.
-    [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))].into_iter().filter_map(primary_local_ip).collect()
+/// Local addresses we can advertise, for the families we bound. The probes are
+/// route lookups only and are never sent to.
+fn local_ips(families: &[Family]) -> Vec<IpAddr> {
+    let mut out = Vec::with_capacity(2);
+    for family in families {
+        let probe = match family {
+            Family::V4 => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            Family::V6 => IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)),
+        };
+        out.extend(primary_local_ip(probe).filter(|ip| ip.is_ipv4() == (*family == Family::V4)));
+    }
+    out
 }
 
 /// Resolves `host:port` STUN server strings, both address families.
@@ -207,46 +262,54 @@ fn plausible(addr: &SocketAddr) -> bool {
     }
 }
 
-/// Gathers host + server-reflexive candidates on `socket`.
-pub async fn gather_candidates(socket: &UdpSocket, stun_servers: &[String], rng: &SystemRandom) -> Vec<Candidate> {
+/// Gathers host + server-reflexive candidates, one set per bound family.
+pub async fn gather_candidates(
+    sockets: &Sockets,
+    stun_servers: &[String],
+    rng: &SystemRandom,
+) -> Vec<Candidate> {
     let mut out = Vec::new();
-    let port = match socket.local_addr() {
-        Ok(a) => a.port(),
-        Err(e) => {
-            warn!(error = %e, "udp socket has no local address");
-            return out;
+    let locals = local_ips(&sockets.families());
+    // Host candidates first, IPv4 before IPv6, so peers dial the family most
+    // likely to work first.
+    for (family, socket) in sockets.iter() {
+        let Ok(local) = socket.local_addr() else {
+            warn!(?family, "udp socket has no local address");
+            continue;
+        };
+        for ip in locals.iter().filter(|ip| ip.is_ipv4() == (family == Family::V4)) {
+            out.push(Candidate { addr: SocketAddr::new(*ip, local.port()), kind: CandidateKind::Host });
         }
-    };
-    for ip in local_ips() {
-        out.push(Candidate { addr: SocketAddr::new(ip, port), kind: CandidateKind::Host });
     }
 
+    // One reflexive address per family, found on the socket that family uses so
+    // QUIC later reuses the same NAT mapping.
     let deadline = Instant::now() + GATHER_TIMEOUT;
-    let mut reflexive = false;
-    for server in stun_servers.iter().take(3) {
-        for server_addr in resolve(server).await {
-            // The socket is IPv4, so only an IPv4 server can answer it. This is
-            // decided by the address itself rather than by a default-route
-            // probe: an isolated LAN still has a reachable STUN responder.
-            if server_addr.is_ipv6() || reflexive {
-                continue;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
+    for (family, socket) in sockets.iter() {
+        for server in stun_servers.iter().take(3) {
+            let mut answered = false;
+            for server_addr in resolve(server).await {
+                if server_addr.is_ipv4() != (family == Family::V4) {
+                    continue;
+                }
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return out;
+                }
+                let Some(mapped) = stun_query(socket, server_addr, left, rng).await else {
+                    debug!(%server_addr, "stun query got no answer");
+                    continue;
+                };
+                let observed = wire_addr(mapped);
+                if !out.iter().any(|c| c.addr == observed) {
+                    out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
+                }
+                answered = true;
                 break;
             }
-            let Some(mapped) = stun_query(socket, server_addr, left, rng).await else {
-                debug!(%server_addr, "stun query got no answer");
-                continue;
-            };
-            reflexive = true;
-            let observed = wire_addr(mapped);
-            if !out.iter().any(|c| c.addr == observed) {
-                out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
+            if answered {
+                break;
             }
-        }
-        if reflexive {
-            break;
         }
     }
     out.truncate(MAX_CANDIDATES);
@@ -318,18 +381,20 @@ fn into_endpoint(
     Ok((endpoint, punch))
 }
 
-/// Host side: accept the viewer's QUIC connection.
+/// One incoming handshake and the endpoint it arrived on.
+type Arrival = (Family, Endpoint, quinn::Incoming);
+/// Re-arming accept loop for a single endpoint.
+type Listener<'a> = Pin<Box<dyn Stream<Item = Arrival> + Send + 'a>>;
+
+/// Host side: accepts the viewer's QUIC connection on whichever family it
+/// chooses, from one listening socket per family.
 pub struct QuicHost {
-    endpoint: Endpoint,
+    endpoints: Vec<(Family, Endpoint)>,
     punch_cancel: CancellationToken,
 }
 
 impl QuicHost {
-    pub fn new(
-        socket: UdpSocket,
-        cert: &HostCertificate,
-        viewer_candidates: &[Candidate],
-    ) -> Result<Self, NetworkError> {
+    pub fn new(sockets: Sockets, cert: &HostCertificate, viewer_candidates: &[Candidate]) -> Result<Self, NetworkError> {
         let mut tls = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
@@ -341,28 +406,57 @@ impl QuicHost {
         server.transport_config(transport_config());
         server.migration(true);
 
-        let (endpoint, punch) = into_endpoint(socket, Some(server))?;
         let supplied = viewer_candidates.len();
-        let targets = dialable_candidates(viewer_candidates);
-        if supplied > targets.len() {
-            debug!(supplied, usable = targets.len(), "filtered peer candidates");
+        let dialable = dialable_candidates(viewer_candidates);
+        if supplied > dialable.len() {
+            debug!(supplied, usable = dialable.len(), "filtered peer candidates");
         }
+
         let punch_cancel = CancellationToken::new();
-        spawn_punching(punch, targets, punch_cancel.clone());
-        Ok(Self { endpoint, punch_cancel })
+        let mut endpoints = Vec::with_capacity(2);
+        for (family, socket) in [(Family::V4, sockets.v4), (Family::V6, sockets.v6)] {
+            let Some(socket) = socket else { continue };
+            let (endpoint, punch) = into_endpoint(socket, Some(server.clone()))?;
+            // Punch only at addresses this socket can actually reach.
+            let targets: Vec<SocketAddr> =
+                dialable.iter().copied().filter(|a| a.is_ipv4() == (family == Family::V4)).collect();
+            spawn_punching(punch, targets, punch_cancel.clone());
+            endpoints.push((family, endpoint));
+        }
+        if endpoints.is_empty() {
+            return Err(NetworkError::Unreachable);
+        }
+        Ok(Self { endpoints, punch_cancel })
     }
 
     /// Accepts the viewer's session connection and wraps it as a [`RawLink`].
     /// The caller authenticates it via key confirmation.
     ///
     /// A peer that advertises several candidates can complete a TLS handshake on
-    /// more than one connection, so each handshake races to be the one that
-    /// carries the viewer's control stream. Nothing is detached and the number
-    /// in flight is bounded, so an unauthenticated peer that handshakes without
-    /// ever opening a stream holds a fixed amount of state, and every losing
-    /// connection is closed as soon as this returns.
+    /// more than one connection, on either family, so each handshake races to be
+    /// the one that carries the viewer's control stream. Nothing is detached and
+    /// the number in flight is bounded, so an unauthenticated peer that
+    /// handshakes without ever opening a stream holds a fixed amount of state,
+    /// and every losing connection is closed as soon as this returns.
     pub async fn accept(&self, wait: Duration) -> Result<RawLink, NetworkError> {
         let picked = timeout(wait, async {
+            let listeners: Vec<Listener<'_>> = self
+                .endpoints
+                .iter()
+                .map(|(family, endpoint)| {
+                    let family = *family;
+                    let arm = endpoint.clone();
+                    stream::unfold(arm, move |endpoint| {
+                        let (family, owned) = (family, endpoint.clone());
+                        async move {
+                            let incoming = endpoint.accept().await?;
+                            Some(((family, owned, incoming), endpoint))
+                        }
+                    })
+                })
+                .map(|s| Box::pin(s) as Listener<'_>)
+                .collect();
+            let mut incoming = stream::select_all(listeners);
             let mut racing = FuturesUnordered::new();
             loop {
                 if racing.len() >= MAX_PENDING_ACCEPTS {
@@ -372,18 +466,18 @@ impl QuicHost {
                         None => return Err(NetworkError::Unreachable),
                     }
                 }
-                let pending = if racing.is_empty() {
-                    self.endpoint.accept().await
+                let arrived = if racing.is_empty() {
+                    incoming.next().await
                 } else {
                     tokio::select! {
-                        pending = self.endpoint.accept() => pending,
+                        next = incoming.next() => next,
                         hit = racing.next() => match hit {
                             Some(Some(hit)) => return Ok(hit),
                             Some(None) | None => continue,
                         },
                     }
                 };
-                let Some(pending) = pending else {
+                let Some((_, endpoint, pending)) = arrived else {
                     return Err(NetworkError::Unreachable);
                 };
                 racing.push(async move {
@@ -391,16 +485,16 @@ impl QuicHost {
                     // Only the viewer opens a control stream; anything else is a
                     // candidate that lost the peer's own race.
                     let control = timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await.ok()?.ok()?;
-                    Some((conn, control))
+                    Some((conn, control, endpoint))
                 });
             }
         })
         .await
         .map_err(|_| NetworkError::Unreachable)??;
-        let (conn, control) = picked;
+        let (conn, control, endpoint) = picked;
         info!(remote = %conn.remote_address(), "quic connection accepted");
         self.punch_cancel.cancel();
-        Ok(spawn_pump(conn, control, self.endpoint.clone()))
+        Ok(spawn_pump(conn, control, endpoint))
     }
 }
 
@@ -460,9 +554,10 @@ impl ServerCertVerifier for PinnedCert {
     }
 }
 
-/// Viewer side: connect to whichever host candidate answers first.
+/// Viewer side: connects to whichever host candidate answers first, dialing
+/// each candidate from the socket of its own family.
 pub async fn connect_viewer(
-    socket: UdpSocket,
+    sockets: Sockets,
     host_candidates: &[Candidate],
     cert_sha256: [u8; 32],
     wait: Duration,
@@ -479,29 +574,45 @@ pub async fn connect_viewer(
     let mut client = quinn::ClientConfig::new(Arc::new(crypto));
     client.transport_config(transport_config());
 
-    let (mut endpoint, punch) = into_endpoint(socket, None)?;
-    endpoint.set_default_client_config(client);
     let supplied = host_candidates.len();
-    let targets = dialable_candidates(host_candidates);
-    if supplied > targets.len() {
-        debug!(supplied, usable = targets.len(), "filtered peer candidates");
+    let dialable = dialable_candidates(host_candidates);
+    if supplied > dialable.len() {
+        debug!(supplied, usable = dialable.len(), "filtered peer candidates");
     }
-    if targets.is_empty() {
+
+    let punch_cancel = CancellationToken::new();
+    let mut endpoints: Vec<(Family, Endpoint)> = Vec::with_capacity(2);
+    for (family, socket) in [(Family::V4, sockets.v4), (Family::V6, sockets.v6)] {
+        let Some(socket) = socket else { continue };
+        let targets: Vec<SocketAddr> =
+            dialable.iter().copied().filter(|a| a.is_ipv4() == (family == Family::V4)).collect();
+        // Nothing to dial on this family: do not bind it at all.
+        if targets.is_empty() {
+            continue;
+        }
+        let (mut endpoint, punch) = into_endpoint(socket, None)?;
+        endpoint.set_default_client_config(client.clone());
+        spawn_punching(punch, targets, punch_cancel.clone());
+        endpoints.push((family, endpoint));
+    }
+    if endpoints.is_empty() {
         return Err(NetworkError::Unreachable);
     }
-    let punch_cancel = CancellationToken::new();
-    spawn_punching(punch, targets.clone(), punch_cancel.clone());
 
     let race = async {
         let deadline = Instant::now() + wait;
         loop {
             let mut attempts = FuturesUnordered::new();
             // Happy eyeballs: each candidate is dialed a stagger interval after
-            // the previous one, so a peer with several candidates normally gets
-            // a single connection instead of one per address.
-            for (index, addr) in targets.iter().copied().enumerate() {
-                let delay = DIAL_STAGGER * index as u32;
+            // the previous one, so a peer with several candidates normally gets a
+            // single connection instead of one per address.
+            for (index, addr) in dialable.iter().copied().enumerate() {
+                let family = Family::of(addr);
+                let Some((_, endpoint)) = endpoints.iter().find(|(f, _)| *f == family) else {
+                    continue;
+                };
                 let endpoint = endpoint.clone();
+                let delay = DIAL_STAGGER * index as u32;
                 attempts.push(async move {
                     if !delay.is_zero() {
                         sleep(delay).await;
@@ -510,12 +621,12 @@ pub async fn connect_viewer(
                         Ok(connecting) => connecting.await.map_err(|e| e.to_string()),
                         Err(e) => Err(e.to_string()),
                     };
-                    (addr, result)
+                    (addr, result, endpoint)
                 });
             }
-            while let Some((addr, result)) = attempts.next().await {
+            while let Some((addr, result, endpoint)) = attempts.next().await {
                 match result {
-                    Ok(conn) => return Ok(conn),
+                    Ok(conn) => return Ok((conn, endpoint)),
                     Err(e) => debug!(%addr, error = %e, "candidate failed"),
                 }
             }
@@ -528,13 +639,13 @@ pub async fn connect_viewer(
             sleep(DIAL_RETRY).await;
         }
     };
-    let conn = timeout(wait, race).await.map_err(|_| NetworkError::Unreachable);
+    let raced = timeout(wait, race).await.map_err(|_| NetworkError::Unreachable);
     punch_cancel.cancel();
-    let conn = conn??;
+    let (conn, endpoint) = raced??;
     info!(remote = %conn.remote_address(), "quic connection established");
     let (mut send, recv) = conn.open_bi().await?;
-    // Streams are only announced once data flows; send a zero-length marker
-    // so the host's accept_bi() resolves immediately.
+    // Streams are only announced once data flows; send a zero-length marker so
+    // the host's accept_bi() resolves immediately.
     send.write_all(&0u32.to_le_bytes()).await.map_err(|e| NetworkError::QuicConfig(e.to_string()))?;
     Ok(spawn_pump(conn, (send, recv), endpoint))
 }

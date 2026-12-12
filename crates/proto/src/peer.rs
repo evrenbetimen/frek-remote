@@ -24,6 +24,30 @@ pub struct Candidate {
     pub kind: CandidateKind,
 }
 
+/// Address family of a candidate.
+///
+/// Derived from the address on the wire, but named here so grouping and
+/// per-family transport policy are a protocol concept rather than something the
+/// socket layer decides. A peer that speaks only IPv4 simply never sends `V6`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    V4,
+    V6,
+}
+
+impl Family {
+    pub fn of(addr: SocketAddr) -> Self {
+        if addr.is_ipv4() { Family::V4 } else { Family::V6 }
+    }
+}
+
+impl Candidate {
+    pub fn family(&self) -> Family {
+        Family::of(self.addr)
+    }
+}
+
 /// Serialized as `h264` / `h265` / `av1` in JSON (UI); variant index in postcard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
