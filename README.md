@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/branding/frek-logo.svg" alt="Frek Remote" width="120" height="120">
+</p>
+
 # Frek Remote
 
 [![CI](https://github.com/evrenbetimen/frek-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/evrenbetimen/frek-remote/actions/workflows/ci.yml)
@@ -35,7 +39,8 @@ frek-remote/
 │           ├── host.rs viewer.rs stream.rs router.rs signaling.rs identity.rs
 │           └── ipc.rs         stdio framing to Electron
 ├── services/signaling/        Axum: /ws signaling, /relay blind relay, UDP STUN responder
-└── apps/desktop/              Electron main/preload + React renderer (WebCodecs)
+├── apps/desktop/              Electron main/preload + React renderer (WebCodecs)
+└── assets/branding/           logo and app icons (SVG sources, macOS/Windows/Tauri sets)
 ```
 
 ## Data path
