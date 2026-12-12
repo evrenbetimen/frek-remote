@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tauri::Manager as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
-use tauri::Manager as _;
 use tokio::sync::{Mutex, mpsc};
 use tracing::{debug, warn};
 
@@ -23,8 +23,9 @@ use crate::framing::{Frame, FrameReader, FramingError, encode_json};
 const MAX_RESTARTS: usize = 5;
 const RESTART_WINDOW: Duration = Duration::from_secs(60);
 const KILL_GRACE: Duration = Duration::from_secs(2);
-/// Video frames buffered between the agent and the webview pull loop.
-const VIDEO_QUEUE: usize = 2;
+/// Video frames buffered between the agent and the webview pull loop. The agent
+/// itself queues four, so matching that keeps a burst without adding latency.
+const VIDEO_QUEUE: usize = 4;
 const KEYFRAME_REPAIR_INTERVAL: Duration = Duration::from_millis(250);
 /// Commands larger than this (or a stuck pipe) are dropped instead of queued.
 const MAX_STDIN_BACKLOG: usize = 1024 * 1024;
@@ -47,15 +48,12 @@ pub struct Supervisor {
     events: EventSink,
     video: mpsc::Sender<Vec<u8>>,
     last_repair: Mutex<Instant>,
+    waiting_for_keyframe: Mutex<bool>,
     pub dropped_frames: AtomicU64,
 }
 
 impl Supervisor {
-    pub fn new(
-        binary: PathBuf,
-        events: EventSink,
-        video: mpsc::Sender<Vec<u8>>,
-    ) -> Arc<Self> {
+    pub fn new(binary: PathBuf, events: EventSink, video: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
         Arc::new(Self {
             binary,
             args: Mutex::new(Vec::new()),
@@ -70,6 +68,7 @@ impl Supervisor {
             events,
             video,
             last_repair: Mutex::new(Instant::now() - KEYFRAME_REPAIR_INTERVAL),
+            waiting_for_keyframe: Mutex::new(false),
             dropped_frames: AtomicU64::new(0),
         })
     }
@@ -218,7 +217,10 @@ impl Supervisor {
                 Ok(frames) => {
                     for frame in frames {
                         match frame {
-                            Frame::Json(value) => (self.events)(value),
+                            Frame::Json(value) => {
+                                tracing::debug!(event = %value, "agent event");
+                                (self.events)(value)
+                            }
                             Frame::Video(body) => self.offer_video(body).await,
                         }
                     }
@@ -253,12 +255,23 @@ impl Supervisor {
     }
 
     /// Never blocks the reader: when the webview is behind, the frame is dropped
-    /// and a keyframe is requested so the next one is decodable on its own.
+    /// and a keyframe is requested so the next one is decodable on its own. Deltas
+    /// stay dropped until that keyframe arrives, so a slow window does not force a
+    /// keyframe request per frame.
     async fn offer_video(&self, body: Vec<u8>) {
+        let keyframe = body.get(12).is_some_and(|flags| flags & 1 == 1);
+        if *self.waiting_for_keyframe.lock().await {
+            if !keyframe {
+                self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            *self.waiting_for_keyframe.lock().await = false;
+        }
         match self.video.try_send(body) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                *self.waiting_for_keyframe.lock().await = true;
                 self.request_keyframe_repair().await;
             }
             Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -338,7 +351,6 @@ impl Supervisor {
             }
         }
     }
-
 }
 
 /// Precedence: explicit env override, bundled resource, release build, debug build.

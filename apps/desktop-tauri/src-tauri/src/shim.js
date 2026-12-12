@@ -69,6 +69,7 @@
   var channel = new MessageChannel();
   var shellPort = channel.port1;
   var ackWaiter = null;
+  var delivered = 0;
 
   shellPort.onmessage = function () {
     var waiter = ackWaiter;
@@ -111,6 +112,7 @@
         continue;
       }
       var view = new DataView(body);
+      delivered++;
       shellPort.postMessage({
         seq: view.getUint32(8, true),
         ptsUs: Number(view.getBigUint64(0, true)),
@@ -162,10 +164,7 @@
   // Module scripts run before DOMContentLoaded, so the renderer's `message`
   // listener is installed by the time this fires.
   window.addEventListener('DOMContentLoaded', function () {
-      diag(
-      'dom-ready remoti=' + !!window.remoti + ' internals=' + !!window.__TAURI_INTERNALS__ + ' selftest=' + !!window.__FREK_SELFTEST,
-    );
-    startSelfTestIfConfigured();
+      startSelfTestIfConfigured();
     window.postMessage({ type: 'remoti:video-port' }, '*', [channel.port2]);
   });
 
@@ -173,16 +172,8 @@
     console.error('video pump stopped', err);
   });
 
-  invoke('shell_trace', { payload: { stage: 'shim-loaded' } }).then(
-    function () {
-      diag('invoke-ok');
-    },
-    function (err) {
-      diag('invoke-fail ' + String(err && (err.message || err)));
-    },
-  );
   window.addEventListener('error', function (e) {
-    diag('page-error ' + (e && e.message));
+    if (window.__FREK_SELFTEST) diag('page-error ' + (e && e.message));
   });
 
   function trace(stage, extra) {
@@ -240,6 +231,17 @@
       if (!canvas) continue;
       report.paint = sampleCanvas(canvas);
     }
+    report.tieFirstFrame = null;
+    var firstFrameAt = null;
+    for (var s0 = 0; s0 < 40 && !firstFrameAt; s0++) {
+      if (delivered > 0) firstFrameAt = Math.round(performance.now());
+      else await sleep(50);
+    }
+    report.firstFrameMs = firstFrameAt;
+    var streamStart = delivered;
+    await sleep(3000);
+    report.delivered = delivered;
+    report.stream = { seconds: 3, frames: delivered - streamStart, fps: +((delivered - streamStart) / 3).toFixed(1) };
     report.domAfter = (document.body.innerText || '').slice(0, 400);
     report.canvasSize = canvas ? { width: canvas.width, height: canvas.height } : null;
     var png = null;

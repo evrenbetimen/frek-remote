@@ -69,6 +69,26 @@ The only renderer changes are additive: `connect-src` in `apps/desktop/src/rende
 gains `ipc: http://ipc.localhost` (Tauri's command transport) and `apps/desktop/package.json` gains
 a `build:renderer` script.
 
+## Verifying the video path without a second machine
+
+`src-tauri/src/shim.js` carries a development-only self check: with
+`FREK_SELFTEST_ID` / `FREK_SELFTEST_PASSWORD` set (read in debug builds only), the window drives a
+real `viewer.connect` through the same bridge the UI uses, waits for the canvas to carry real pixels,
+and writes `report.json` plus `canvas.png` to `$FREK_SELFTEST_OUT`. With a `remoti-agent host`
+running on a local signaling server this is end-to-end proof (agent → stdio → Tauri → shim →
+WebCodecs → canvas) on a single machine:
+
+```sh
+cargo run -p remoti-signaling                                   # ws://127.0.0.1:8080/ws
+target/debug/remoti-agent --signaling ws://127.0.0.1:8080/ws host   # note ID + password
+cd apps/desktop-tauri
+FREK_SELFTEST_ID=... FREK_SELFTEST_PASSWORD=... FREK_SELFTEST_OUT=/tmp/out npm run dev
+```
+
+The report lists the event sequence (`session:connecting` → `session:connected` → `video.config`),
+the delivered frame count, frames/second over three seconds, and the canvas statistics (mean
+luminance, distinct colours); `canvas.png` is what the window actually displayed.
+
 ## macOS permissions
 
 Screen Recording and Accessibility are still requested by the agent, and macOS attributes them to

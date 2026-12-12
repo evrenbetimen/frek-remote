@@ -44,10 +44,7 @@ pub fn normalize_signaling_url(input: &str) -> Result<String, String> {
         _ => return Err("Adres wss:// ile başlamalı.".into()),
     }
     if url.scheme() == "ws" && !matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")) {
-        return Err(
-            "Şifresiz ws:// yalnızca bu bilgisayardaki bir sunucu için kullanılabilir; wss:// kullanın."
-                .into(),
-        );
+        return Err("Şifresiz ws:// yalnızca bu bilgisayardaki bir sunucu için kullanılabilir; wss:// kullanın.".into());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err("Adres kullanıcı adı veya parola içeremez.".into());

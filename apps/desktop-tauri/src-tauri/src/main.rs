@@ -96,10 +96,7 @@ fn platform_name() -> &'static str {
 }
 
 fn settings_path(app: &tauri::AppHandle) -> std::path::PathBuf {
-    app.path()
-        .app_config_dir()
-        .unwrap_or_else(|_| std::path::PathBuf::from("."))
-        .join("settings.json")
+    app.path().app_config_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")).join("settings.json")
 }
 
 fn signaling_settings(shell: &Shell) -> Value {
@@ -158,9 +155,7 @@ async fn set_signaling(
             Err(error) => return Ok(json!({ "ok": false, "error": error })),
         },
     };
-    let saved = settings::Settings {
-        signaling_url: if url.is_some() { Some(next.clone()) } else { None },
-    };
+    let saved = settings::Settings { signaling_url: if url.is_some() { Some(next.clone()) } else { None } };
     if let Err(err) = settings::save(&settings_path(&app), &saved) {
         return Ok(json!({ "ok": false, "error": format!("Ayar kaydedilemedi: {err}") }));
     }
@@ -227,13 +222,43 @@ async fn selftest_report(mut payload: Value, png: Option<String>) -> Result<(), 
     std::process::exit(0);
 }
 
+/// macOS shows the bundle icon in the Dock; a development run has no bundle, so
+/// set it from the icon we ship. `apps/desktop/electron/main.ts` does the same
+/// with `app.dock.setIcon`.
+#[cfg(target_os = "macos")]
+fn apply_dock_icon() {
+    use objc2::AnyThread as _;
+    use objc2_app_kit::{NSApplication, NSImage};
+    use objc2_foundation::{MainThreadMarker, NSData};
+
+    let Some(marker) = MainThreadMarker::new() else {
+        return;
+    };
+    let bytes = include_bytes!("../icons/128x128@2x.png");
+    let data = NSData::with_bytes(bytes);
+    let Some(image) = NSImage::initWithData(NSImage::alloc(), &data) else {
+        return;
+    };
+    // SAFETY: called once on the main thread during setup, and the image outlives
+    // the call that retains it.
+    unsafe { NSApplication::sharedApplication(marker).setApplicationIconImage(Some(&image)) };
+}
+
 fn main() {
+    // Panics inside supervisor tasks are otherwise swallowed by the runtime.
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        eprintln!("[panic] {info}");
+        default_hook(info);
+    }));
     let filter = tracing_subscriber::EnvFilter::try_from_env("FREK_LOG")
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let app = tauri::Builder::default()
         .setup(|app| {
+            #[cfg(target_os = "macos")]
+            apply_dock_icon();
             let handle = app.handle().clone();
 
             // Settings: our own file, or the Electron install's on first run.
@@ -268,40 +293,34 @@ fn main() {
                 signaling: Mutex::new(signaling),
             });
 
+            #[cfg(debug_assertions)]
+            let selftest = std::env::var("FREK_SELFTEST_ID")
+                .ok()
+                .zip(std::env::var("FREK_SELFTEST_PASSWORD").ok())
+                .map(|(device_id, password)| {
+                    format!("window.__FREK_SELFTEST = {{ deviceId: {device_id:?}, password: {password:?} }};")
+                });
+            #[cfg(not(debug_assertions))]
+            let selftest: Option<String> = None;
+
+            let selftest_active = selftest.is_some();
             let mut window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
                 .title("Frek Remote")
                 .inner_size(1280.0, 800.0)
                 .min_inner_size(900.0, 600.0)
+                // A remote desktop must keep decoding and painting when another
+                // window is in front; WKWebView throttles timers and rAF otherwise.
+                .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
                 .initialization_script(include_str!("shim.js"));
-            #[cfg(debug_assertions)]
-            if let (Ok(device_id), Ok(password)) = (
-                std::env::var("FREK_SELFTEST_ID"),
-                std::env::var("FREK_SELFTEST_PASSWORD"),
-            ) {
-                window = window.initialization_script(&format!(
-                    "window.__FREK_SELFTEST = {{ deviceId: {device_id:?}, password: {password:?} }};"
-                ));
+            if let Some(script) = &selftest {
+                window = window.initialization_script(script.clone());
             }
             window
                 .on_page_load(|webview, payload| {
-                    eprintln!("[page] {:?} {}", payload.event(), payload.url());
-                    if std::env::var("FREK_SHELL_PROBE").is_ok() {
-                        let webview = webview.clone();
-                        tauri::async_runtime::spawn(async move {
-                            for i in 0..8 {
-                                tokio::time::sleep(Duration::from_secs(2)).await;
-                                if let Ok(title) = webview.title() {
-                                    eprintln!("[title {i}] {title}");
-                                }
-                            }
-                        });
-                    }
+                    tracing::debug!(event = ?payload.event(), url = %payload.url(), "webview page load");
+                    let _ = webview;
                 })
                 .on_navigation(|url| {
-                    if url.scheme() == "frek-diag" {
-                        eprintln!("[diag] {url}");
-                        return false;
-                    }
                     // Keep the window on our own document; nothing else loads here.
                     matches!(url.scheme(), "tauri" | "asset")
                         || (url.scheme() == "http" && url.host_str() == Some("localhost"))
@@ -309,16 +328,12 @@ fn main() {
                 .build()?;
 
             #[cfg(debug_assertions)]
-            if std::env::var("FREK_SHELL_PROBE").is_ok() {
-                let probe_window = app.get_webview_window("main").expect("main window");
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                    if let Ok(value) = probe_window.eval(
-                        "JSON.stringify({bridge: !!window.remoti, selftest: !!window.__FREK_SELFTEST, tauri: !!window.__TAURI__, href: location.href, dom: (document.body && document.body.innerText || '').length})",
-                    ) {
-                        eprintln!("[probe] eval ok {value:?}");
-                    }
-                });
+            if selftest_active {
+                // Measure with the window in front: an occluded WKWebView runs its
+                // timers and rAF slower, which is not what a person sees.
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.set_focus();
+                }
             }
 
             let starter = supervisor.clone();
