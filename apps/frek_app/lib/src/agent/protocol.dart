@@ -1,0 +1,262 @@
+/// Typed view of the agent's stdio IPC protocol.
+///
+/// The Rust side (`crates/core_engine/src/ipc.rs`) documents the wire shape;
+/// this file is the shell's half of it. Events are parsed leniently: an unknown
+/// event type or field is never fatal, because the shell has to survive an
+/// agent that is newer than it is.
+library;
+
+enum SessionRole { host, viewer }
+
+enum SessionState { connecting, connected, reconnecting, ended }
+
+enum LinkKind { quic, relay }
+
+SessionRole? sessionRoleFrom(String? raw) => switch (raw) {
+  'host' => SessionRole.host,
+  'viewer' => SessionRole.viewer,
+  _ => null,
+};
+
+SessionState? sessionStateFrom(String? raw) => switch (raw) {
+  'connecting' => SessionState.connecting,
+  'connected' => SessionState.connected,
+  'reconnecting' => SessionState.reconnecting,
+  'ended' => SessionState.ended,
+  _ => null,
+};
+
+LinkKind? linkKindFrom(String? raw) => switch (raw) {
+  'quic' => LinkKind.quic,
+  'relay' => LinkKind.relay,
+  _ => null,
+};
+
+String linkKindLabel(LinkKind? kind) => switch (kind) {
+  LinkKind.quic => 'Direct QUIC (P2P)',
+  LinkKind.relay => 'Relayed (WebSocket)',
+  null => 'Unknown transport',
+};
+
+/// Agent → shell events.
+sealed class UiEvent {
+  const UiEvent();
+
+  /// Parses one JSON event frame. Returns `null` for event types this shell
+  /// does not know yet.
+  static UiEvent? parse(Map<String, Object?> json) {
+    final type = json['type'];
+    if (type is! String) return null;
+    switch (type) {
+      case 'ready':
+        return ReadyEvent(
+          version: _string(json['version']) ?? 'unknown',
+          platform: _string(json['platform']) ?? 'unknown',
+        );
+      case 'signaling':
+        return SignalingEvent(
+          connected: json['connected'] == true,
+          deviceId: _string(json['deviceId']),
+          reason: _string(json['reason']),
+        );
+      case 'host.ready':
+        return HostReadyEvent(
+          deviceId: _string(json['deviceId']) ?? '',
+          password: _string(json['password']) ?? '',
+        );
+      case 'host.stopped':
+        return const HostStoppedEvent();
+      case 'session':
+        final role = sessionRoleFrom(_string(json['role']));
+        final state = sessionStateFrom(_string(json['state']));
+        if (role == null || state == null) return null;
+        return SessionEvent(
+          role: role,
+          state: state,
+          peer: _string(json['peer']),
+          transport: linkKindFrom(_string(json['transport'])),
+          reason: _string(json['reason']),
+        );
+      case 'video.config':
+        return VideoConfigEvent(
+          codec: _string(json['codec']) ?? '',
+          width: _int(json['width']) ?? 0,
+          height: _int(json['height']) ?? 0,
+          fps: _int(json['fps']) ?? 0,
+        );
+      case 'control':
+        return ControlEvent(allowed: json['allowed'] == true);
+      case 'stats':
+        return StatsEvent(
+          role: sessionRoleFrom(_string(json['role'])),
+          bitrateBps: _int(json['bitrateBps']) ?? 0,
+          fps: _int(json['fps']) ?? 0,
+          rttMs: _int(json['rttMs']) ?? 0,
+          loss: _double(json['loss']) ?? 0,
+          transport: linkKindFrom(_string(json['transport'])),
+        );
+      case 'permissions':
+        return PermissionsEvent(
+          screen: json['screen'] == true,
+          input: json['input'] == true,
+        );
+      case 'error':
+        return ErrorEvent(
+          code: _string(json['code']) ?? 'unknown',
+          message: _string(json['message']) ?? '',
+        );
+    }
+    return null;
+  }
+}
+
+class ReadyEvent extends UiEvent {
+  const ReadyEvent({required this.version, required this.platform});
+
+  final String version;
+  final String platform;
+}
+
+class SignalingEvent extends UiEvent {
+  const SignalingEvent({required this.connected, this.deviceId, this.reason});
+
+  final bool connected;
+  final String? deviceId;
+  final String? reason;
+}
+
+class HostReadyEvent extends UiEvent {
+  const HostReadyEvent({required this.deviceId, required this.password});
+
+  final String deviceId;
+  final String password;
+}
+
+class HostStoppedEvent extends UiEvent {
+  const HostStoppedEvent();
+}
+
+class SessionEvent extends UiEvent {
+  const SessionEvent({
+    required this.role,
+    required this.state,
+    this.peer,
+    this.transport,
+    this.reason,
+  });
+
+  final SessionRole role;
+  final SessionState state;
+  final String? peer;
+  final LinkKind? transport;
+  final String? reason;
+}
+
+class VideoConfigEvent extends UiEvent {
+  const VideoConfigEvent({
+    required this.codec,
+    required this.width,
+    required this.height,
+    required this.fps,
+  });
+
+  final String codec;
+  final int width;
+  final int height;
+  final int fps;
+}
+
+class ControlEvent extends UiEvent {
+  const ControlEvent({required this.allowed});
+
+  final bool allowed;
+}
+
+class StatsEvent extends UiEvent {
+  const StatsEvent({
+    required this.bitrateBps,
+    required this.fps,
+    required this.rttMs,
+    required this.loss,
+    this.role,
+    this.transport,
+  });
+
+  final SessionRole? role;
+  final int bitrateBps;
+  final int fps;
+  final int rttMs;
+  final double loss;
+  final LinkKind? transport;
+}
+
+class PermissionsEvent extends UiEvent {
+  const PermissionsEvent({required this.screen, required this.input});
+
+  final bool screen;
+
+  /// Input injection (Accessibility) permission.
+  final bool input;
+}
+
+class ErrorEvent extends UiEvent {
+  const ErrorEvent({required this.code, required this.message});
+
+  final String code;
+  final String message;
+}
+
+/// Shell → agent commands. Each factory returns the exact JSON the agent parses.
+abstract final class UiCommand {
+  static Map<String, Object?> hostStart({bool allowControl = true}) => {
+    'type': 'host.start',
+    'allowControl': allowControl,
+  };
+
+  static Map<String, Object?> hostStop() => {'type': 'host.stop'};
+
+  static Map<String, Object?> hostRotatePassword() => {'type': 'host.rotatePassword'};
+
+  static Map<String, Object?> hostSetControl({required bool allowed}) => {
+    'type': 'host.setControl',
+    'allowed': allowed,
+  };
+
+  /// [codecs] are the wire names the shell can decode today: `h264`, `h265`,
+  /// `av1`. The agent picks the first one the host also supports.
+  static Map<String, Object?> viewerConnect({
+    required String deviceId,
+    required String password,
+    List<String> codecs = const ['h264'],
+  }) => {'type': 'viewer.connect', 'deviceId': deviceId, 'password': password, 'codecs': codecs};
+
+  static Map<String, Object?> viewerDisconnect() => {'type': 'viewer.disconnect'};
+
+  static Map<String, Object?> viewerRequestKeyframe() => {'type': 'viewer.requestKeyframe'};
+
+  static Map<String, Object?> viewerReport({required int framesDropped, required int decodeQueue}) => {
+    'type': 'viewer.report',
+    'framesDropped': framesDropped,
+    'decodeQueue': decodeQueue,
+  };
+
+  static Map<String, Object?> permissionsCheck() => {'type': 'permissions.check'};
+
+  static Map<String, Object?> permissionsRequest() => {'type': 'permissions.request'};
+
+  static Map<String, Object?> shutdown() => {'type': 'shutdown'};
+}
+
+String? _string(Object? value) => value is String ? value : null;
+
+int? _int(Object? value) => switch (value) {
+  int v => v,
+  double v when v == v.roundToDouble() => v.round(),
+  _ => null,
+};
+
+double? _double(Object? value) => switch (value) {
+  double v => v,
+  int v => v.toDouble(),
+  _ => null,
+};

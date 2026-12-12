@@ -1,0 +1,121 @@
+/// Root widget: owns the [AppModel] and wires the scripted dev switches.
+library;
+
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/material.dart';
+
+import '../agent/transport.dart';
+import '../launch_options.dart';
+import '../state/app_model.dart';
+import '../state/settings.dart';
+import 'app_scope.dart';
+import 'shell.dart';
+import 'theme.dart';
+
+class FrekApp extends StatefulWidget {
+  const FrekApp({
+    required this.transportFactory,
+    required this.settings,
+    required this.peers,
+    required this.options,
+    super.key,
+  });
+
+  final AgentTransportFactory transportFactory;
+  final SignalingSettings settings;
+  final PeerHistory peers;
+  final LaunchOptions options;
+
+  @override
+  State<FrekApp> createState() => _FrekAppState();
+}
+
+class _FrekAppState extends State<FrekApp> {
+  late final AppModel _model;
+  bool _scriptStarted = false;
+  Timer? _exitTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    _model = AppModel(
+      transportFactory: widget.transportFactory,
+      settings: widget.settings,
+      peers: widget.peers,
+      signalingUrlOverride: widget.options.signalingUrl,
+      extraAgentArgs: widget.options.agentArgs,
+    );
+    _model.addListener(_onModelChanged);
+    unawaited(_model.initialize());
+    if (widget.options.exitAfter case final exitAfter?) {
+      _exitTimer = Timer(exitAfter, () async {
+        debugPrint('[selfcheck] exit-after elapsed; shutting down');
+        await _model.shutdown();
+        exit(0);
+      });
+    }
+  }
+
+  String _lastSnapshot = '';
+
+  /// Mirrors every state change into the log (so a scripted run is auditable)
+  /// and applies the dev switches once the agent is on the signaling server.
+  /// The switches call exactly what the buttons call.
+  void _onModelChanged() {
+    final host = _model.host;
+    final session = _model.session;
+    final snapshot = [
+      'agent=${_model.agentState.name}',
+      'signaling=${_model.signalingConnected}',
+      if (_model.signalingDeviceId case final id?) 'device=$id',
+      'host=${_model.hostPhase.name}',
+      if (host != null) 'password=${host.password}',
+      'permissions=${_model.screenPermission ? 'screen' : '-'}/${_model.inputPermission ? 'input' : '-'}',
+      'session=${session?.state.name ?? 'none'}',
+      if (session?.role != null) 'role=${session!.role.name}',
+      if (session?.transport != null) 'transport=${session!.transport!.name}',
+      'bitrate=${_model.linkStats.bitrateBps}',
+      'fps=${_model.linkStats.fps}',
+      'frames=${_model.stream.frames}',
+    ].join(' ');
+    if (snapshot == _lastSnapshot) return;
+    _lastSnapshot = snapshot;
+    debugPrint('[selfcheck] $snapshot');
+
+    if (_scriptStarted || !_model.signalingConnected) return;
+    _scriptStarted = true;
+    if (widget.options.autoHost) {
+      debugPrint('[selfcheck] auto-host: starting host');
+      _model.startHosting();
+    }
+    final target = widget.options.autoConnect;
+    if (target != null) {
+      final error = _model.connect(deviceId: target, password: widget.options.autoPassword ?? '');
+      debugPrint('[selfcheck] auto-connect $target -> ${error ?? 'command sent'}');
+    }
+  }
+
+  @override
+  void dispose() {
+    _exitTimer?.cancel();
+    _model.removeListener(_onModelChanged);
+    unawaited(_model.shutdown());
+    _model.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AppScope(
+      model: _model,
+      child: MaterialApp(
+        title: 'Frek Remote',
+        debugShowCheckedModeBanner: false,
+        theme: buildFrekTheme(),
+        home: const ShellScreen(),
+      ),
+    );
+  }
+}
