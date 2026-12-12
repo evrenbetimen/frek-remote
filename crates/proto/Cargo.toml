@@ -1,6 +1,6 @@
 [package]
 name = "remoti-proto"
-description = "Wire and signaling protocol shared by the Remoti agent and signaling service"
+description = "Wire and signaling protocol shared by the Frek Remote agent and signaling service"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

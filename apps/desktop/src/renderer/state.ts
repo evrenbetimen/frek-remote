@@ -56,7 +56,7 @@ export function reducer(state: AppState, action: Action): AppState {
         password: undefined,
         hostSession: undefined,
         viewerSession: undefined,
-        error: action.restarting ? state.error : { code: 'agent', message: 'Remoti servisi durdu. Uygulamayı yeniden başlatın.' },
+        error: action.restarting ? state.error : { code: 'agent', message: 'Frek Remote servisi durdu. Uygulamayı yeniden başlatın.' },
       };
     case 'signaling':
       return {

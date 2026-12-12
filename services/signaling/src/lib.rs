@@ -1,4 +1,4 @@
-//! Remoti signaling service (Axum).
+//! Frek Remote signaling service (Axum).
 //!
 //! * `GET /ws`: authenticated signaling (device discovery + opaque handshake routing).
 //! * `GET /relay?token=…`: blind TCP/WebSocket relay for UDP-blocked peers.

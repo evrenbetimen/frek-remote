@@ -1,10 +1,19 @@
-# Remoti
+# Frek Remote
 
-P2P remote desktop with NAT traversal and end-to-end encryption.
+[![CI](https://github.com/evrenbetimen/frek-remote/actions/workflows/ci.yml/badge.svg)](https://github.com/evrenbetimen/frek-remote/actions/workflows/ci.yml)
+[![Release](https://github.com/evrenbetimen/frek-remote/actions/workflows/release.yml/badge.svg)](https://github.com/evrenbetimen/frek-remote/actions/workflows/release.yml)
+
+Frek Remote is a peer-to-peer remote desktop from [frek.org](https://frek.org): NAT traversal and
+end-to-end encryption, no account, and a signaling relay that only ever forwards records it cannot
+decrypt.
 Rust core, Rust/Axum signaling service, and an Electron + React shell.
 
+Naming: the product is **Frek Remote**. Crates, binaries, the npm workspace package and the Rust
+data directory still carry the previous `remoti` name; the mechanical rename is tracked in
+[docs/rebrand-inventory.md](docs/rebrand-inventory.md).
+
 ```
-remoti/
+frek-remote/
 ├── Cargo.toml                 workspace (resolver 3, edition 2024, LTO release profile)
 ├── crates/
 │   ├── proto/                 wire types shared by every component (serde/postcard, STUN codec)
@@ -147,7 +156,7 @@ Signing is optional and comes from repository secrets: `WIN_CSC_LINK` / `WIN_CSC
 `MAC_CSC_LINK` / `MAC_CSC_KEY_PASSWORD` for macOS, and `APPLE_ID` / `APPLE_APP_SPECIFIC_PASSWORD` / `APPLE_TEAM_ID`
 for notarization. Without them the Windows installer is unsigned and the macOS app is ad-hoc signed (not notarized), and
 the run logs a warning. macOS quarantines ad-hoc signed downloads; open the app once with right-click → Open, or run
-`xattr -dr com.apple.quarantine /Applications/Remoti.app`.
+`xattr -dr com.apple.quarantine "/Applications/Frek Remote.app"`.
 
 ```sh
 cd apps/desktop && npm run package   # local installer for the current OS into apps/desktop/release/

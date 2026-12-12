@@ -73,7 +73,7 @@ fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
 fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     if !macos::preflight_permission() {
         return Err(CaptureError::PermissionDenied(
-            "grant Screen Recording to Remoti in System Settings > Privacy & Security",
+            "grant Screen Recording to Frek Remote in System Settings > Privacy & Security",
         ));
     }
     match sck::SckCapturer::new() {

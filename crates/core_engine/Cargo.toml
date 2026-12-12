@@ -1,6 +1,6 @@
 [package]
 name = "remoti-core"
-description = "Remoti agent: capture, encode, E2EE QUIC transport, input injection"
+description = "Frek Remote agent: capture, encode, E2EE QUIC transport, input injection"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
