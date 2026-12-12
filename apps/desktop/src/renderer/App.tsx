@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useState } from 'react';
 
+import logoUrl from './assets/frek-logo.svg';
 import { ConnectPanel } from './components/ConnectPanel';
 import { HostPanel } from './components/HostPanel';
 import { RemoteView } from './components/RemoteView';
@@ -19,7 +20,10 @@ export function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <span className="brand">Frek Remote</span>
+        <span className="brand">
+          <img src={logoUrl} alt="" className="brand-mark" />
+          Frek Remote
+        </span>
         <div className="topbar-actions">
           <span className={`status ${state.online ? 'online' : 'offline'}`}>
             <span className="dot" />

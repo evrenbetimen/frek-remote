@@ -1,6 +1,7 @@
 // Electron main process: owns the window, the agent process and the video
 // MessagePort. The renderer is sandboxed and never touches Node or stdio.
 
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 
 import { BrowserWindow, MessageChannelMain, type MessagePortMain, app, ipcMain, session, shell, systemPreferences } from 'electron';
@@ -96,8 +97,25 @@ function hardenSession(): void {
   session.defaultSession.setPermissionCheckHandler(() => false);
 }
 
+// Explicit window icon for platforms that do not read it from the app bundle or
+// the executable; packaging ships it as a resource next to the agent binary.
+function windowIcon(): string | undefined {
+  const file = app.isPackaged
+    ? path.join(process.resourcesPath, 'icon.png')
+    : path.join(__dirname, '../../build/icon.png');
+  return existsSync(file) ? file : undefined;
+}
+
+// A development run launches the Electron binary itself, so macOS shows the stock
+// Electron icon in the Dock unless the app sets its own.
+function applyDockIcon(): void {
+  const icon = windowIcon();
+  if (icon) app.dock?.setIcon(icon);
+}
+
 function createWindow(): void {
   win = new BrowserWindow({
+    icon: windowIcon(),
     width: 1280,
     height: 800,
     minWidth: 900,
@@ -208,6 +226,7 @@ if (!singleInstance) {
 
   void app.whenReady().then(async () => {
     hardenSession();
+    applyDockIcon();
     const saved = await loadSettings(settingsFile(app.getPath('userData')));
     if (saved.signalingUrl) {
       signalingUrl = saved.signalingUrl;
