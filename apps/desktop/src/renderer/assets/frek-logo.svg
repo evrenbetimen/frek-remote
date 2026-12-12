@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" fill="none" role="img" aria-label="Frek Remote">
+  <defs>
+    <radialGradient id="frekBody" cx="38%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#86efac"/>
+      <stop offset="55%" stop-color="#22c55e"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </radialGradient>
+    <linearGradient id="frekLeaf" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#bbf7d0"/>
+      <stop offset="100%" stop-color="#16a34a"/>
+    </linearGradient>
+  </defs>
+  <path d="M60 34C34 34 18 50 18 73C18 96 36 108 60 108C84 108 102 96 102 73C102 50 86 34 60 34Z" fill="url(#frekBody)"/>
+  <ellipse cx="41" cy="54" rx="11" ry="6" transform="rotate(-28 41 54)" fill="#ffffff" fill-opacity="0.3"/>
+  <path d="M60 35C60 25 63 18 68 14" stroke="#166534" stroke-width="5" stroke-linecap="round"/>
+  <path d="M60 35C50 28 38 30 33 36C42 38 51 39 60 36Z" fill="url(#frekLeaf)"/>
+  <path d="M60 35C70 28 82 30 87 36C78 38 69 39 60 36Z" fill="url(#frekLeaf)"/>
+  <path d="M60 35C52 38 45 45 45 51C51 47 56 42 60 36Z" fill="url(#frekLeaf)"/>
+  <path d="M60 35C68 38 75 45 75 51C69 47 64 42 60 36Z" fill="url(#frekLeaf)"/>
+</svg>
