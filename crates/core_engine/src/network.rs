@@ -63,6 +63,10 @@ const PUNCH_PAYLOAD: &[u8] = b"RMTI";
 pub const MAX_CANDIDATES: usize = 12;
 /// Handshakes the host holds open at once while waiting for the session connection.
 const MAX_PENDING_ACCEPTS: usize = 8;
+/// How long an accepted handshake may take to open its control stream. A peer
+/// that completes TLS and then stalls is evicted instead of holding a slot, so
+/// idle handshakes can never keep the real viewer out.
+const STREAM_OPEN_WAIT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -384,7 +388,9 @@ impl QuicHost {
                 };
                 racing.push(async move {
                     let conn = pending.await.ok()?;
-                    let control = conn.accept_bi().await.ok()?;
+                    // Only the viewer opens a control stream; anything else is a
+                    // candidate that lost the peer's own race.
+                    let control = timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await.ok()?.ok()?;
                     Some((conn, control))
                 });
             }
@@ -719,6 +725,56 @@ mod tests {
     fn keeps_both_families() {
         let list = vec![candidate("198.51.100.4", 4433), candidate("[2001:db8::4]", 4433)];
         assert_eq!(dialable_candidates(&list).len(), 2);
+    }
+
+    /// A peer that completes the handshake and never opens a stream must not be
+    /// able to hold the accept slots and keep the real viewer out.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_handshakes_do_not_block_the_viewer() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let host_socket = bind_udp(0).await.unwrap();
+        let port = host_socket.local_addr().unwrap().port();
+        let cert = HostCertificate::generate().unwrap();
+        let host = QuicHost::new(host_socket, &cert, &[]).unwrap();
+        let host_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+        let accept = tokio::spawn(async move { host.accept(Duration::from_secs(20)).await });
+        // Let the accept loop start draining handshakes before they arrive.
+        sleep(Duration::from_millis(100)).await;
+
+        // Fill and overrun every accept slot with connections that never open a
+        // stream, which is what a peer racing candidates looks like.
+        let mut idle = Vec::new();
+        for _ in 0..(MAX_PENDING_ACCEPTS + 2) {
+            let provider = provider();
+            let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(PinnedCert { sha256: cert.sha256, provider }))
+                .with_no_client_auth();
+            tls.alpn_protocols = vec![ALPN.to_vec()];
+            let mut client = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls).unwrap()));
+            client.transport_config(transport_config());
+            let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            endpoint.set_default_client_config(client);
+            idle.push(endpoint.connect(host_addr, SERVER_NAME).unwrap().await.unwrap());
+        }
+
+        let targets = [Candidate { addr: host_addr, kind: CandidateKind::Host }];
+        let link = timeout(
+            Duration::from_secs(20),
+            connect_viewer(bind_udp(0).await.unwrap(), &targets, cert.sha256, Duration::from_secs(20)),
+        )
+        .await
+        .expect("viewer was locked out by idle handshakes")
+        .expect("viewer connect failed");
+        let mut host_link = accept.await.unwrap().expect("host never accepted the viewer");
+
+        link.control_tx.send(vec![4, 2]).await.unwrap();
+        let (_, payload) = timeout(Duration::from_secs(5), host_link.inbound_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(payload, vec![4, 2]);
+        drop(idle);
     }
 
     /// A reachable STUN responder is queried even when the host has no default
