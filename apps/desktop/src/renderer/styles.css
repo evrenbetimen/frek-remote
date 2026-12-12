@@ -25,7 +25,8 @@ button, input { font: inherit; color: inherit; }
 
 .app { display: flex; flex-direction: column; height: 100%; }
 .topbar { display: flex; align-items: center; justify-content: space-between; padding: 14px 24px; border-bottom: 1px solid var(--border); -webkit-app-region: drag; }
-.brand { font-weight: 700; letter-spacing: 0.02em; font-size: 16px; }
+.brand { display: inline-flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: 0.02em; font-size: 16px; }
+.brand-mark { width: 20px; height: 20px; display: block; }
 .status { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
 .status .dot, .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
 .status.online .dot, .dot.connected { background: var(--ok); }
