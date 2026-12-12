@@ -1,0 +1,610 @@
+/// The shell's single source of truth.
+///
+/// Every field below is set from real `remoti-agent` events (or from a user
+/// action that sends a real command); nothing is simulated. The model is
+/// framework-free so the same code can be driven headlessly in a test or a CLI
+/// session prover.
+library;
+
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+
+import '../agent/frames.dart';
+import '../agent/protocol.dart';
+import '../agent/transport.dart';
+import 'settings.dart';
+
+enum HostPhase { off, opening, live }
+
+enum ActivityKind { info, good, warn, error }
+
+class HostInfo {
+  HostInfo({required this.deviceId, required this.password, required this.allowControl});
+
+  String deviceId;
+  String password;
+  bool allowControl;
+}
+
+class SessionInfo {
+  const SessionInfo({
+    required this.role,
+    required this.state,
+    this.peer,
+    this.transport,
+    this.reason,
+    this.since,
+  });
+
+  final SessionRole role;
+  final SessionState state;
+  final String? peer;
+  final LinkKind? transport;
+  final String? reason;
+  final DateTime? since;
+
+  bool get isActive => state == SessionState.connecting || state == SessionState.connected;
+
+  SessionInfo copyWith({
+    SessionState? state,
+    LinkKind? transport,
+    String? reason,
+    DateTime? since,
+    String? peer,
+  }) => SessionInfo(
+    role: role,
+    state: state ?? this.state,
+    peer: peer ?? this.peer,
+    transport: transport ?? this.transport,
+    reason: reason ?? this.reason,
+    since: since ?? this.since,
+  );
+}
+
+class StreamStats {
+  const StreamStats({
+    required this.codec,
+    required this.width,
+    required this.height,
+    required this.fps,
+    required this.frames,
+    required this.bytes,
+    this.firstFrameAt,
+    this.lastKeyframeAt,
+  });
+
+  final String codec;
+  final int width;
+  final int height;
+  final int fps;
+  final int frames;
+  final int bytes;
+  final DateTime? firstFrameAt;
+  final DateTime? lastKeyframeAt;
+
+  double get megaBytes => bytes / (1024 * 1024);
+
+  StreamStats copyWith({
+    String? codec,
+    int? width,
+    int? height,
+    int? fps,
+    int? frames,
+    int? bytes,
+    DateTime? firstFrameAt,
+    DateTime? lastKeyframeAt,
+  }) => StreamStats(
+    codec: codec ?? this.codec,
+    width: width ?? this.width,
+    height: height ?? this.height,
+    fps: fps ?? this.fps,
+    frames: frames ?? this.frames,
+    bytes: bytes ?? this.bytes,
+    firstFrameAt: firstFrameAt ?? this.firstFrameAt,
+    lastKeyframeAt: lastKeyframeAt ?? this.lastKeyframeAt,
+  );
+
+  static const StreamStats empty = StreamStats(
+    codec: '',
+    width: 0,
+    height: 0,
+    fps: 0,
+    frames: 0,
+    bytes: 0,
+  );
+}
+
+class LinkStats {
+  const LinkStats({this.bitrateBps = 0, this.fps = 0, this.rttMs = 0, this.loss = 0, this.transport});
+
+  final int bitrateBps;
+  final int fps;
+  final int rttMs;
+  final double loss;
+  final LinkKind? transport;
+
+  static const LinkStats empty = LinkStats();
+}
+
+class ActivityEntry {
+  const ActivityEntry(this.at, this.text, this.kind);
+
+  final DateTime at;
+  final String text;
+  final ActivityKind kind;
+}
+
+class AppError {
+  const AppError(this.at, this.code, this.message);
+
+  final DateTime at;
+  final String code;
+  final String message;
+}
+
+class AppModel extends ChangeNotifier {
+  AppModel({
+    required AgentTransportFactory transportFactory,
+    required SignalingSettings settings,
+    required PeerHistory peers,
+    String? signalingUrlOverride,
+    List<String> extraAgentArgs = const <String>[],
+    DateTime Function()? clock,
+  }) : _transportFactory = transportFactory,
+       _signalingUrlOverride = signalingUrlOverride,
+       _extraAgentArgs = extraAgentArgs,
+       _settings = settings,
+       _peers = peers,
+       _clock = clock ?? DateTime.now;
+
+  final AgentTransportFactory _transportFactory;
+  final SignalingSettings _settings;
+  final PeerHistory _peers;
+  final DateTime Function() _clock;
+  final String? _signalingUrlOverride;
+  final List<String> _extraAgentArgs;
+
+  AgentTransport? _transport;
+  final List<StreamSubscription<Object?>> _subscriptions = <StreamSubscription<Object?>>[];
+
+  AgentTransportState _agentState = AgentTransportState.stopped;
+  String _agentVersion = '';
+  String _agentPlatform = '';
+  String _signalingUrl = defaultSignalingUrl;
+  bool _signalingConnected = false;
+  String? _signalingDeviceId;
+  String? _signalingProblem;
+  bool _screenPermission = false;
+  bool _inputPermission = false;
+  bool _permissionsKnown = false;
+  HostPhase _hostPhase = HostPhase.off;
+  HostInfo? _host;
+  SessionInfo? _session;
+  LinkStats _linkStats = LinkStats.empty;
+  StreamStats _stream = StreamStats.empty;
+  List<RecentPeer> _recentPeers = const <RecentPeer>[];
+  final List<ActivityEntry> _activity = <ActivityEntry>[];
+  final List<AppError> _errors = <AppError>[];
+  bool _allowControl = true;
+  String? _serverError;
+  Timer? _reportTimer;
+  int _framesDropped = 0;
+  int _unreportedDrops = 0;
+  bool _sawKeyframe = false;
+  bool _disposed = false;
+
+  AgentTransportState get agentState => _agentState;
+  bool get agentReady => _agentState == AgentTransportState.running;
+  String get agentVersion => _agentVersion;
+  String get agentPlatform => _agentPlatform;
+  String get signalingUrl => _signalingUrl;
+  bool get signalingConnected => _signalingConnected;
+  String? get signalingDeviceId => _signalingDeviceId;
+  String? get signalingProblem => _signalingProblem;
+  bool get screenPermission => _screenPermission;
+  bool get inputPermission => _inputPermission;
+  bool get permissionsKnown => _permissionsKnown;
+  HostPhase get hostPhase => _hostPhase;
+  HostInfo? get host => _host;
+  bool get allowControl => _allowControl;
+  SessionInfo? get session => _session;
+  SessionInfo? get hostSession => _session?.role == SessionRole.host ? _session : null;
+  SessionInfo? get viewerSession => _session?.role == SessionRole.viewer ? _session : null;
+  LinkStats get linkStats => _linkStats;
+  StreamStats get stream => _stream;
+  List<RecentPeer> get recentPeers => _recentPeers;
+  List<ActivityEntry> get activity => List<ActivityEntry>.unmodifiable(_activity);
+  List<AppError> get errors => List<AppError>.unmodifiable(_errors);
+  String? get serverError => _serverError;
+  bool get hosting => _hostPhase == HostPhase.live;
+  int get framesDropped => _framesDropped;
+
+  Future<void> initialize() async {
+    _signalingUrl = _signalingUrlOverride ?? await _settings.loadSignalingUrl();
+    _recentPeers = await _peers.load();
+    _note('Yerel geçmiş yüklendi (${_recentPeers.length} cihaz)', ActivityKind.info);
+    notifyListeners();
+    await _boot();
+  }
+
+  Future<void> _boot() async {
+    await _teardownTransport();
+    final transport = _transportFactory([
+      '--signaling',
+      _signalingUrl,
+      ..._extraAgentArgs,
+      '--log-format',
+      'text',
+    ]);
+    _transport = transport;
+    _subscriptions.add(transport.events.listen(_onEvent));
+    _subscriptions.add(transport.video.listen(_onVideo));
+    _subscriptions.add(transport.logs.listen((line) => _note(line, ActivityKind.info, quiet: true)));
+    _subscriptions.add(transport.states.listen(_onTransportState));
+    await transport.start();
+    if (transport.currentState == AgentTransportState.running) {
+      _agentState = AgentTransportState.running;
+      _send(UiCommand.permissionsCheck());
+    }
+    notifyListeners();
+  }
+
+  Future<void> _teardownTransport() async {
+    for (final sub in _subscriptions) {
+      await sub.cancel();
+    }
+    _subscriptions.clear();
+    final transport = _transport;
+    _transport = null;
+    if (transport != null) await transport.close();
+    _agentState = AgentTransportState.stopped;
+  }
+
+  void _send(Map<String, Object?> command) => _transport?.send(command);
+
+  // ---------------------------------------------------------------- actions
+
+  Future<void> startHosting() async {
+    if (!agentReady) return;
+    _hostPhase = HostPhase.opening;
+    _note('Erişim açılıyor…', ActivityKind.info);
+    _send(UiCommand.hostStart(allowControl: _allowControl));
+    notifyListeners();
+  }
+
+  void stopHosting() {
+    _send(UiCommand.hostStop());
+    _note('Erişim kapatılıyor…', ActivityKind.warn);
+    notifyListeners();
+  }
+
+  void rotatePassword() {
+    _send(UiCommand.hostRotatePassword());
+    _note('Yeni tek kullanımlık şifre istendi', ActivityKind.info);
+  }
+
+  void setAllowControl(bool allowed) {
+    _allowControl = allowed;
+    final host = _host;
+    if (host != null) host.allowControl = allowed;
+    _send(UiCommand.hostSetControl(allowed: allowed));
+    _note(allowed ? 'Uzak kontrol açık' : 'Yalnızca izleme modu', ActivityKind.info);
+    notifyListeners();
+  }
+
+  /// Returns `null` on success or a message describing why the input is invalid.
+  String? connect({required String deviceId, required String password}) {
+    final cleanId = validateDeviceId(deviceId);
+    if (cleanId == null) {
+      return 'Kimlik 9 haneli olmalı.';
+    }
+    if (normalizePassword(password).isEmpty) {
+      return 'Şifre boş olamaz.';
+    }
+    _session = SessionInfo(
+      role: SessionRole.viewer,
+      state: SessionState.connecting,
+      peer: cleanId,
+      since: _clock(),
+    );
+    _stream = StreamStats.empty;
+    _linkStats = LinkStats.empty;
+    _sawKeyframe = false;
+    _send(
+      UiCommand.viewerConnect(
+        deviceId: cleanId,
+        password: normalizePassword(password),
+        // Decoding is not implemented in this unit (see the report): ask for
+        // the codecs the agent can send, in preference order.
+        codecs: const ['h264', 'h265'],
+      ),
+    );
+    _note('Bağlanılıyor: ${formatDeviceId(cleanId)}', ActivityKind.info);
+    notifyListeners();
+    return null;
+  }
+
+  void disconnect() {
+    _send(UiCommand.viewerDisconnect());
+    _note('Bağlantı kesiliyor…', ActivityKind.warn);
+    notifyListeners();
+  }
+
+  void requestPermissions() {
+    _send(UiCommand.permissionsRequest());
+    _note(
+      'İzin isteği gönderildi. macOS, Ekran Kaydı için kendisi sorar; Erişilebilirlik '
+      'için Sistem Ayarları > Gizlilik ve Güvenlik > Erişilebilirlik bölümünü kullanın.',
+      ActivityKind.warn,
+    );
+    notifyListeners();
+  }
+
+  void checkPermissions() {
+    _send(UiCommand.permissionsCheck());
+  }
+
+  void requestKeyframe() {
+    _send(UiCommand.viewerRequestKeyframe());
+    _note('Anahtar kare istendi', ActivityKind.info);
+  }
+
+  /// Validates and persists [raw]; restarting the agent is what applies it,
+  /// so the caller's sessions end with the agent.
+  Future<String?> setSignalingUrl(String raw) async {
+    final result = normalizeSignalingUrl(raw);
+    switch (result) {
+      case UrlError(:final message):
+        _serverError = message;
+        notifyListeners();
+        return message;
+      case UrlOk(:final url):
+        _serverError = null;
+        if (url == _signalingUrl) {
+          notifyListeners();
+          return null;
+        }
+        _signalingUrl = url;
+        await _settings.saveSignalingUrl(url);
+        _note('Sunucu değişti: $url', ActivityKind.info);
+        _resetSessionState();
+        notifyListeners();
+        await _boot();
+        return null;
+    }
+  }
+
+  /// Replaces the agent process with a fresh one (same signaling URL).
+  Future<void> restartAgent() async {
+    _resetSessionState();
+    _note('Ajan yeniden başlatılıyor…', ActivityKind.warn);
+    notifyListeners();
+    await _boot();
+  }
+
+  Future<void> shutdown() async {
+    _reportTimer?.cancel();
+    _reportTimer = null;
+    _send(UiCommand.shutdown());
+    await _teardownTransport();
+  }
+
+  // ------------------------------------------------------------- event pumps
+
+  void _onTransportState(AgentTransportState state) {
+    _agentState = state;
+    if (state == AgentTransportState.restarting) {
+      _note('Ajan yeniden başlatılıyor…', ActivityKind.warn);
+    } else if (state == AgentTransportState.failed) {
+      _note('Ajan çalışmıyor', ActivityKind.error);
+    }
+    notifyListeners();
+  }
+
+  void _onEvent(UiEvent event) {
+    switch (event) {
+      case ReadyEvent(:final version, :final platform):
+        _agentVersion = version;
+        _agentPlatform = platform;
+        _note('Ajan hazır: v$version ($platform)', ActivityKind.good);
+        _send(UiCommand.permissionsCheck());
+      case SignalingEvent(:final connected, :final deviceId, :final reason):
+        _signalingConnected = connected;
+        _signalingDeviceId = deviceId ?? (connected ? _signalingDeviceId : null);
+        _signalingProblem = connected ? null : reason;
+        _note(
+          connected
+              ? 'Signaling bağlandı${deviceId != null ? ' · kimlik $deviceId' : ''}'
+              : 'Signaling bağlantısı yok${reason != null ? ' · $reason' : ''}',
+          connected ? ActivityKind.good : ActivityKind.warn,
+        );
+      case HostReadyEvent(:final deviceId, :final password):
+        _hostPhase = HostPhase.live;
+        final host = _host;
+        if (host == null) {
+          _host = HostInfo(deviceId: deviceId, password: password, allowControl: _allowControl);
+        } else {
+          host
+            ..deviceId = deviceId
+            ..password = password;
+        }
+        _note('Erişime açık · şifre $password', ActivityKind.good);
+      case HostStoppedEvent():
+        _hostPhase = HostPhase.off;
+        _host = null;
+        _stream = StreamStats.empty;
+        _note('Erişim kapatıldı', ActivityKind.info);
+      case SessionEvent(:final role, :final state, :final peer, :final transport, :final reason):
+        _applySession(role: role, state: state, peer: peer, transport: transport, reason: reason);
+      case VideoConfigEvent(:final codec, :final width, :final height, :final fps):
+        _stream = _stream.copyWith(codec: codec, width: width, height: height, fps: fps);
+        _note('Video: $codec · ${width}x$height · $fps fps', ActivityKind.info);
+      case ControlEvent(:final allowed):
+        _allowControl = allowed;
+        final host = _host;
+        if (host != null) host.allowControl = allowed;
+      case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport):
+        _linkStats = LinkStats(
+          bitrateBps: bitrateBps,
+          fps: fps,
+          rttMs: rttMs,
+          loss: loss,
+          transport: transport ?? _linkStats.transport,
+        );
+      case PermissionsEvent(:final screen, :final input):
+        _screenPermission = screen;
+        _inputPermission = input;
+        _permissionsKnown = true;
+        _note(
+          'İzinler · Ekran Kaydı ${screen ? 'açık' : 'kapalı'} · Erişilebilirlik ${input ? 'açık' : 'kapalı'}',
+          screen && input ? ActivityKind.good : ActivityKind.warn,
+        );
+      case ErrorEvent(:final code, :final message):
+        _errors.insert(0, AppError(_clock(), code, message));
+        if (_errors.length > 20) _errors.removeLast();
+        _note('Hata [$code] $message', ActivityKind.error);
+        if (code == 'invalid_device_id' || code == 'invalid_password') {
+          _session = _session?.copyWith(state: SessionState.ended, reason: message);
+        }
+    }
+    notifyListeners();
+  }
+
+  void _applySession({
+    required SessionRole role,
+    required SessionState state,
+    String? peer,
+    LinkKind? transport,
+    String? reason,
+  }) {
+    final previous = _session;
+    _session = SessionInfo(
+      role: role,
+      state: state,
+      peer: peer ?? previous?.peer,
+      transport: transport ?? previous?.transport,
+      reason: reason,
+      since: state == SessionState.connecting ? _clock() : previous?.since,
+    );
+    switch (state) {
+      case SessionState.connecting:
+        _note('${_roleLabel(role)} oturumu kuruluyor…', ActivityKind.info);
+      case SessionState.connected:
+        final remote = _session?.peer;
+        _note(
+          '${_roleLabel(role)} oturumu kuruldu${remote != null ? ' · ${formatDeviceId(remote)}' : ''}'
+          '${_session?.transport != null ? ' · ${linkKindLabel(_session?.transport)}' : ''}',
+          ActivityKind.good,
+        );
+        if (role == SessionRole.viewer && remote != null) {
+          unawaited(
+            _peers.record(_recentPeers, RecentPeer(
+              deviceId: remote,
+              label: 'Cihaz ${formatDeviceId(remote)}',
+              lastConnected: _clock(),
+            )).then((peers) {
+              _recentPeers = peers;
+              notifyListeners();
+            }),
+          );
+        }
+      case SessionState.reconnecting:
+        _note('${_roleLabel(role)} oturumu yeniden bağlanıyor…', ActivityKind.warn);
+      case SessionState.ended:
+        _note(
+          '${_roleLabel(role)} oturumu bitti${reason != null ? ' · $reason' : ''}',
+          ActivityKind.warn,
+        );
+        _linkStats = LinkStats.empty;
+        _stream = StreamStats.empty;
+        _sawKeyframe = false;
+    }
+  }
+
+  void _onVideo(VideoFrame frame) {
+    // Nothing decodes these access units yet, so the shell's job is to keep
+    // the pipe drained and report honest numbers back to the agent.
+    if (!_sawKeyframe) {
+      if (!frame.keyframe) {
+        _framesDropped++;
+        _unreportedDrops++;
+        return;
+      }
+      _sawKeyframe = true;
+    }
+    final now = _clock();
+    _stream = _stream.copyWith(
+      frames: _stream.frames + 1,
+      bytes: _stream.bytes + frame.data.length,
+      firstFrameAt: _stream.firstFrameAt ?? now,
+      lastKeyframeAt: frame.keyframe ? now : _stream.lastKeyframeAt,
+      codec: _stream.codec.isEmpty ? frame.codecName : _stream.codec,
+    );
+    if (_stream.frames % 15 == 0) notifyListeners();
+    _reportTimer ??= Timer.periodic(const Duration(seconds: 1), (_) => _report());
+  }
+
+  void _report() {
+    _send(UiCommand.viewerReport(framesDropped: _unreportedDrops, decodeQueue: 0));
+    _unreportedDrops = 0;
+  }
+
+  void _resetSessionState() {
+    _session = null;
+    _host = null;
+    _hostPhase = HostPhase.off;
+    _signalingConnected = false;
+    _signalingDeviceId = null;
+    _signalingProblem = null;
+    _permissionsKnown = false;
+    _linkStats = LinkStats.empty;
+    _stream = StreamStats.empty;
+    _sawKeyframe = false;
+  }
+
+  void _note(String text, ActivityKind kind, {bool quiet = false}) {
+    if (quiet && _activity.isNotEmpty) {
+      final last = _activity.last;
+      if (last.text == text) return;
+    }
+    _activity.add(ActivityEntry(_clock(), text, kind));
+    if (_activity.length > 200) _activity.removeAt(0);
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _reportTimer?.cancel();
+    for (final sub in _subscriptions) {
+      unawaited(sub.cancel());
+    }
+    unawaited(_transport?.close());
+    super.dispose();
+  }
+}
+
+String _roleLabel(SessionRole role) => role == SessionRole.host ? 'Paylaşım' : 'Bağlantı';
+
+/// Returns the 9-digit id with whitespace removed, or `null` when invalid.
+String? validateDeviceId(String raw) {
+  final digits = raw.replaceAll(RegExp(r'\s'), '');
+  if (digits.length != 9 || !RegExp(r'^\d{9}$').hasMatch(digits)) return null;
+  return digits;
+}
+
+/// The agent normalises passwords the same way: alphanumerics, upper case.
+String normalizePassword(String raw) =>
+    raw.replaceAll(RegExp('[^A-Za-z0-9]'), '').toUpperCase();
+
+/// `123456789` -> `123 456 789`; the same grouping the Electron shell shows.
+String formatDeviceId(String? id) {
+  if (id == null || id.isEmpty) return '— — —';
+  return id.replaceAllMapped(RegExp(r'(\d{3})(?=\d)'), (m) => '${m[1]} ');
+}
+
+String formatBitrate(int bps) {
+  if (bps >= 1000000) return '${(bps / 1000000).toStringAsFixed(1)} Mb/s';
+  return '${(bps / 1000).round()} kb/s';
+}
