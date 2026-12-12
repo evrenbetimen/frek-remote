@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/proto", "crates/core_engine", "services/signaling"]
+members = [
+    "crates/proto",
+    "crates/core_engine",
+    "crates/frek-app",
+    "services/signaling",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +16,14 @@ repository = "https://github.com/evrenbetimen/remoti"
 
 [workspace.dependencies]
 remoti-proto = { path = "crates/proto" }
+
+# Native UI: GPUI from Zed, pinned to the commit behind tag v0.233.10.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "350f33871e84d5ed83a403523e9490b9bf014a94" }
+# Runtime Metal shader compilation: build-time `.metallib` compilation needs a
+# full Xcode install (`xcrun metal`); Command Line Tools alone are enough here.
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "350f33871e84d5ed83a403523e9490b9bf014a94", features = [
+    "runtime_shaders",
+] }
 
 # Async runtime: only the pieces we use, no "full".
 tokio = { version = "1.47", default-features = false, features = [

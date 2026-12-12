@@ -1,7 +1,9 @@
 # Remoti
 
 P2P remote desktop with NAT traversal and end-to-end encryption.
-Rust core, Rust/Axum signaling service, and an Electron + React shell.
+Rust core, Rust/Axum signaling service, and a native desktop shell in Rust + GPUI
+(GPUI is the direction of travel; the Electron + React app stays until the native
+shell reaches parity).
 
 ```
 remoti/
@@ -26,6 +28,7 @@ remoti/
 │           ├── host.rs viewer.rs stream.rs router.rs signaling.rs identity.rs
 │           └── ipc.rs         stdio framing to Electron
 ├── services/signaling/        Axum: /ws signaling, /relay blind relay, UDP STUN responder
+├── crates/frek-app/            Frek Remote native shell: Rust + GPUI, drives remoti-agent over the same IPC
 └── apps/desktop/              Electron main/preload + React renderer (WebCodecs)
 ```
 
@@ -78,6 +81,47 @@ cargo run -p remoti-core --bin remoti-agent -- --signaling ws://127.0.0.1:8080/w
 cargo build -p remoti-core --release
 cd apps/desktop && npm ci && REMOTI_SIGNALING_URL=ws://127.0.0.1:8080/ws npm run dev
 ```
+
+### Native app (Rust + GPUI)
+
+`crates/frek-app` (binary `frek-app`) is the native shell for **Frek Remote**: a GPUI window (Zed's GPU-accelerated
+Rust UI) that supervises `remoti-agent` as a child process and speaks the same
+length-prefixed stdio IPC (`crates/core_engine/src/ipc.rs`) the Electron main
+process uses. It has no web runtime, no Node and no JavaScript.
+
+```sh
+cargo build -p remoti-core --bin remoti-agent   # the agent the shell drives
+cargo run -p frek-app                           # opens the Frek Remote window
+```
+
+The shell looks for `remoti-agent` next to its own binary (debug, then release);
+set `REMOTI_AGENT_PATH` to point somewhere else, and `REMOTI_SIGNALING_URL` to
+pick the signaling server on first launch (the in-app Sunucu panel persists it
+to the same `settings.json` the Electron build reads).
+
+GPUI comes from Zed's repository pinned to commit `350f3387` (tag `v0.233.10`):
+it is not published on crates.io, so the first build fetches the Zed workspace
+and takes several minutes. On macOS the dependency is built with GPUI's
+`runtime_shaders` feature, because compiling `scene.metal` at build time needs
+a full Xcode install (`xcrun metal`); with Command Line Tools alone, shaders are
+compiled when the app starts.
+
+The crate and binary are named for Frek Remote (future bundle id
+`org.frek.remote`); the existing `remoti-core`, `remoti-proto` and `remoti-agent`
+names stay until the repository-wide rename lands.
+
+`cargo run -p frek-app --features screenshot -- --screenshot out.png` renders the
+live window to a PNG and exits (a dev aid for docs and CI visual checks; it needs
+GPUI's `test-support`, so it stays behind the feature flag). On this machine the
+capture shows layout and colours but no glyphs — a minimal GPUI-only probe
+reproduces that, so it is the capture path, not the shell.
+
+What the window does today: host panel (device id, one-time password, rotate,
+start/stop, remote-control toggle), connect form (peer id + password with
+validation), recent peers, signaling status, per-session state and stats, macOS
+permission prompts, the server panel, and a placeholder where the remote
+framebuffer will render. Video access units are counted and dropped on purpose;
+decoding, input forwarding and multi-window sessions are the next units.
 
 Useful agent flags: `--force-relay`, `--capture synthetic`, `--codec auto|h264|h265|av1`, `--max-bitrate-kbps`,
 `--max-fps`, `--log-format json`.
