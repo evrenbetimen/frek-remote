@@ -1,6 +1,6 @@
 import { useEffect, useReducer, useState } from 'react';
 
-import logoUrl from './assets/frek-logo.svg';
+import logoUrl from './assets/frek-mark.svg';
 import { ConnectPanel } from './components/ConnectPanel';
 import { HostPanel } from './components/HostPanel';
 import { RemoteView } from './components/RemoteView';
