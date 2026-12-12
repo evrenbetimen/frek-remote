@@ -1749,6 +1749,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "socket2",
  "spake2",
  "thiserror",
  "tokio",
