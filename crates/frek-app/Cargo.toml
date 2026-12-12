@@ -1,0 +1,31 @@
+[package]
+name = "frek-app"
+description = "Frek Remote desktop app: native Rust shell on GPUI"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "frek-app"
+path = "src/main.rs"
+
+[features]
+# Enables `--screenshot <file.png>` (renders the live window to a PNG, then
+# quits). Needs GPUI's test-support feature; off for normal builds.
+screenshot = ["gpui/test-support", "gpui_platform/test-support"]
+
+[dependencies]
+# Core types and the stdio IPC contract the agent already speaks.
+remoti-core = { path = "../core_engine", default-features = false }
+remoti-proto.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+futures = "0.3"
+# PNG output for `--screenshot` (already in the tree through gpui).
+image = { version = "0.25", default-features = false, features = ["png"] }
+url = "2.5"
+tracing.workspace = true
+tracing-subscriber.workspace = true
