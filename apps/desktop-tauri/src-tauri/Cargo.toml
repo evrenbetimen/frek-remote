@@ -1,0 +1,23 @@
+[package]
+name = "frek-shell"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Frek Remote desktop shell: Tauri 2 window over the remoti-agent stdio IPC"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde_json.workspace = true
+serde.workspace = true
+tokio = { version = "1.47", default-features = false, features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "process"] }
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+base64.workspace = true

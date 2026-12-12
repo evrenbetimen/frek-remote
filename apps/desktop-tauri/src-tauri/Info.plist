@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+  <dict>
+    <!-- Same strings as the Electron build so the TCC prompt reads the same.
+         The agent is a child process, so macOS attributes Screen Recording and
+         Accessibility to this bundle. -->
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Frek Remote needs screen recording to share this screen with a viewer you approve.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Frek Remote needs Accessibility access to apply remote keyboard and mouse input.</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>LSMinimumSystemVersion</key>
+    <string>12.3</string>
+  </dict>
+</plist>

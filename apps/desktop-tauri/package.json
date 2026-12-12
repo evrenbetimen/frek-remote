@@ -1,0 +1,19 @@
+{
+  "name": "@frek/desktop-tauri",
+  "productName": "Frek Remote",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Frek Remote desktop shell (Tauri 2) hosting the shared React renderer",
+  "author": {
+    "name": "Frek",
+    "url": "https://frek.org"
+  },
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "icons": "tauri icon assets/icon.png -o src-tauri/icons"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

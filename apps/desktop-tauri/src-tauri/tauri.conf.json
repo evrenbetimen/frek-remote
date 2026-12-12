@@ -1,0 +1,39 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Frek Remote",
+  "version": "0.1.0",
+  "identifier": "org.frek.remote",
+  "build": {
+    "frontendDist": "../../desktop/dist/renderer",
+    "beforeDevCommand": "cd ../desktop && FREK_SHELL=tauri npx vite",
+    "beforeBuildCommand": "cd ../desktop && FREK_SHELL=tauri npm run build:renderer",
+    "devUrl": "http://localhost:5173"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": [
+      "app",
+      "dmg"
+    ],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns"
+    ],
+    "category": "Productivity",
+    "shortDescription": "Frek Remote",
+    "longDescription": "Frek Remote: peer-to-peer remote desktop over QUIC with end-to-end encryption.",
+    "macOS": {
+      "minimumSystemVersion": "12.3",
+      "infoPlist": "Info.plist"
+    }
+  }
+}
