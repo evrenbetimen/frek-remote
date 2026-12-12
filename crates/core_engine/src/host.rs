@@ -195,10 +195,13 @@ async fn establish(
         Err(e) => return Err(e.into()),
     };
     let secrets = Arc::new(secrets);
+    // Start listening before the answer goes out: the viewer dials the instant
+    // it has the candidates, and a packet that arrives at a closed port makes
+    // the kernel answer with ICMP unreachable, killing that dial.
+    let quic = network::QuicHost::new(socket, &cert, &offer.candidates)?;
     send_peer(&ctx.signaling, viewer, &session, &PeerSignal::Answer(answer)).await?;
 
     // Race direct QUIC against a relay allocation the viewer may request.
-    let quic = network::QuicHost::new(socket, &cert, &offer.candidates)?;
     let raw = tokio::select! {
         r = quic.accept(QUIC_WAIT) => match r {
             Ok(link) => link,
