@@ -37,7 +37,6 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::net::UdpSocket;
-use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -62,6 +61,8 @@ const PUNCH_PAYLOAD: &[u8] = b"RMTI";
 /// Peer-supplied candidates are unauthenticated until key confirmation, so the
 /// list is capped: every entry costs one punch target and one QUIC dial.
 pub const MAX_CANDIDATES: usize = 12;
+/// Handshakes the host holds open at once while waiting for the session connection.
+const MAX_PENDING_ACCEPTS: usize = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -212,46 +213,35 @@ pub async fn gather_candidates(socket: &UdpSocket, stun_servers: &[String], rng:
             return out;
         }
     };
-    let locals = local_ips();
-    let have_v4 = locals.iter().any(IpAddr::is_ipv4);
-    let have_v6 = locals.iter().any(IpAddr::is_ipv6);
-    for ip in locals {
+    for ip in local_ips() {
         out.push(Candidate { addr: SocketAddr::new(ip, port), kind: CandidateKind::Host });
     }
 
     let deadline = Instant::now() + GATHER_TIMEOUT;
-    let (mut reflexive_v4, mut reflexive_v6) = (false, false);
-    'servers: for server in stun_servers.iter().take(3) {
+    let mut reflexive = false;
+    for server in stun_servers.iter().take(3) {
         for server_addr in resolve(server).await {
-            let known = if server_addr.is_ipv6() { reflexive_v6 } else { reflexive_v4 };
-            let reachable = if server_addr.is_ipv6() { have_v6 } else { have_v4 };
-            // Skip families this host cannot route to, and ones already mapped.
-            if known || !reachable {
+            // The socket is IPv4, so only an IPv4 server can answer it. This is
+            // decided by the address itself rather than by a default-route
+            // probe: an isolated LAN still has a reachable STUN responder.
+            if server_addr.is_ipv6() || reflexive {
                 continue;
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                break 'servers;
+                break;
             }
             let Some(mapped) = stun_query(socket, server_addr, left, rng).await else {
                 debug!(%server_addr, "stun query got no answer");
                 continue;
             };
+            reflexive = true;
             let observed = wire_addr(mapped);
-            if server_addr.is_ipv6() {
-                reflexive_v6 = true;
-            } else {
-                reflexive_v4 = true;
-            }
-            // A STUN server on the local network (or this machine) reports a
-            // loopback mapping. That adds no path we do not already advertise,
-            // and dialing it can win a race against a real interface address.
-            let redundant = false;
-            if !redundant && !out.iter().any(|c| c.addr == observed) {
+            if !out.iter().any(|c| c.addr == observed) {
                 out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
             }
         }
-        if (reflexive_v4 || !have_v4) && (reflexive_v6 || !have_v6) {
+        if reflexive {
             break;
         }
     }
@@ -361,33 +351,47 @@ impl QuicHost {
     /// Accepts the viewer's session connection and wraps it as a [`RawLink`].
     /// The caller authenticates it via key confirmation.
     ///
-    /// A dual-stack peer advertises one candidate per address family, so the
-    /// viewer can complete a TLS handshake on more than one connection. The
-    /// session is whichever connection actually carries its control stream, so
-    /// every accepted connection races to deliver one and the first wins.
+    /// A peer that advertises several candidates can complete a TLS handshake on
+    /// more than one connection, so each handshake races to be the one that
+    /// carries the viewer's control stream. Nothing is detached and the number
+    /// in flight is bounded, so an unauthenticated peer that handshakes without
+    /// ever opening a stream holds a fixed amount of state, and every losing
+    /// connection is closed as soon as this returns.
     pub async fn accept(&self, wait: Duration) -> Result<RawLink, NetworkError> {
-        let (tx, mut rx) = mpsc::channel::<(Connection, (SendStream, RecvStream))>(4);
-        let incoming = async {
-            while let Some(pending) = self.endpoint.accept().await {
-                let tx = tx.clone();
-                tokio::spawn(async move {
-                    let Ok(conn) = pending.await else { return };
-                    // No stream means this was the viewer's losing candidate;
-                    // dropping it closes the connection.
-                    let Ok(control) = conn.accept_bi().await else { return };
-                    let _ = tx.send((conn, control)).await;
+        let picked = timeout(wait, async {
+            let mut racing = FuturesUnordered::new();
+            loop {
+                if racing.len() >= MAX_PENDING_ACCEPTS {
+                    match racing.next().await {
+                        Some(Some(hit)) => return Ok(hit),
+                        Some(None) => continue,
+                        None => return Err(NetworkError::Unreachable),
+                    }
+                }
+                let pending = if racing.is_empty() {
+                    self.endpoint.accept().await
+                } else {
+                    tokio::select! {
+                        pending = self.endpoint.accept() => pending,
+                        hit = racing.next() => match hit {
+                            Some(Some(hit)) => return Ok(hit),
+                            Some(None) | None => continue,
+                        },
+                    }
+                };
+                let Some(pending) = pending else {
+                    return Err(NetworkError::Unreachable);
+                };
+                racing.push(async move {
+                    let conn = pending.await.ok()?;
+                    let control = conn.accept_bi().await.ok()?;
+                    Some((conn, control))
                 });
-            }
-        };
-        tokio::pin!(incoming);
-        let (conn, control) = timeout(wait, async {
-            tokio::select! {
-                hit = rx.recv() => hit.ok_or(NetworkError::Unreachable),
-                _ = &mut incoming => Err(NetworkError::Unreachable),
             }
         })
         .await
         .map_err(|_| NetworkError::Unreachable)??;
+        let (conn, control) = picked;
         info!(remote = %conn.remote_address(), "quic connection accepted");
         self.punch_cancel.cancel();
         Ok(spawn_pump(conn, control, self.endpoint.clone()))
@@ -715,6 +719,31 @@ mod tests {
     fn keeps_both_families() {
         let list = vec![candidate("198.51.100.4", 4433), candidate("[2001:db8::4]", 4433)];
         assert_eq!(dialable_candidates(&list).len(), 2);
+    }
+
+    /// A reachable STUN responder is queried even when the host has no default
+    /// route to probe for a LAN address (isolated network segments).
+    #[tokio::test]
+    async fn queries_a_reachable_stun_server() {
+        let responder = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let responder_addr = responder.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = responder.recv_from(&mut buf).await {
+                if let Some(txid) = stun::parse_request(&buf[..n]) {
+                    // Report the peer's own address, as a STUN server would.
+                    let reply = stun::encode_response(&txid, from);
+                    let _ = responder.send_to(&reply, from).await;
+                }
+            }
+        });
+
+        let socket = bind_udp(0).await.unwrap();
+        let gathered = gather_candidates(&socket, &[responder_addr.to_string()], &SystemRandom::new()).await;
+        assert!(
+            gathered.iter().any(|c| c.kind == CandidateKind::ServerReflexive),
+            "a reachable STUN server must be queried: {gathered:?}"
+        );
     }
 
     #[tokio::test]
