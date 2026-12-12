@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/frek-logo.svg" alt="Frek Remote" width="120" height="120">
+  <img src="assets/branding/frek-mark.svg" alt="Frek Remote" width="120" height="120">
 </p>
 
 # Frek Remote
