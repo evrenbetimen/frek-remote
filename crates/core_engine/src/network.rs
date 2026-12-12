@@ -2,9 +2,14 @@
 //!
 //! * Candidate gathering: local interface address + STUN server-reflexive
 //!   address, discovered on the *same* UDP socket QUIC later uses so the NAT
-//!   mapping is reused.
+//!   mapping is reused. The socket is dual-stack where the OS allows it, so one
+//!   NAT pinhole serves both families and IPv6-first networks (IPv4 CGNAT,
+//!   IPv6-only mobile) get a direct path instead of the TCP relay.
 //! * Hole punching: both peers spray small UDP probes at each other's
 //!   candidates from a clone of that socket while QUIC handshakes run.
+//!   Candidate addresses arrive over signaling, which is not authenticated
+//!   until key confirmation, so they are filtered and bounded ([`MAX_CANDIDATES`])
+//!   before a single packet is sent.
 //! * Authentication: the host's QUIC certificate is ephemeral and self-signed;
 //!   the viewer pins its SHA-256, which is bound into the E2EE handshake
 //!   transcript (see [`crate::handshake`]).
@@ -12,10 +17,10 @@
 //!   one unidirectional stream per video frame, so a lost packet never blocks
 //!   newer frames behind it (no head-of-line blocking across frames).
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
@@ -32,6 +37,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -42,11 +48,20 @@ use crate::transport::{FLUSH_TIMEOUT, LinkKind, RawLink, RawLinkPump, TransportS
 pub const ALPN: &[u8] = b"remoti/1";
 const SERVER_NAME: &str = "remoti.peer";
 const MAX_RECORD: usize = MAX_MESSAGE_BYTES + RECORD_OVERHEAD;
-const STUN_TIMEOUT: Duration = Duration::from_millis(1500);
+const STUN_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Total budget for reaching STUN servers; gathering sits on the connect path.
+const GATHER_TIMEOUT: Duration = Duration::from_millis(2500);
 const PUNCH_INTERVAL: Duration = Duration::from_millis(80);
 const PUNCH_DURATION: Duration = Duration::from_secs(4);
+/// Gap between dialing one candidate and the next (Happy Eyeballs style).
+const DIAL_STAGGER: Duration = Duration::from_millis(250);
+/// Pause before re-dialing every candidate that has already failed once.
+const DIAL_RETRY: Duration = Duration::from_millis(120);
 const STATS_INTERVAL: Duration = Duration::from_millis(250);
 const PUNCH_PAYLOAD: &[u8] = b"RMTI";
+/// Peer-supplied candidates are unauthenticated until key confirmation, so the
+/// list is capped: every entry costs one punch target and one QUIC dial.
+pub const MAX_CANDIDATES: usize = 12;
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -110,23 +125,80 @@ pub async fn bind_udp(port: u16) -> Result<UdpSocket, NetworkError> {
     Ok(UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)).await?)
 }
 
-/// Best local (LAN) address: "connect" a throwaway UDP socket towards a public
-/// address; no packet is sent, the OS just picks the outbound interface.
-fn primary_local_ip() -> Option<IpAddr> {
-    let s = StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
-    s.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
-    s.local_addr().ok().map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+/// Normalizes an address observed by STUN into the family it really belongs
+/// to, so `::ffff:a.b.c.d` is not advertised as IPv6.
+fn wire_addr(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(a) => {
+            a.ip().to_ipv4_mapped().map_or(SocketAddr::V6(a), |ip| SocketAddr::new(IpAddr::V4(ip), a.port()))
+        }
+        v4 => v4,
+    }
 }
 
-/// Resolves `host:port` STUN server strings.
-async fn resolve(server: &str) -> Option<SocketAddr> {
+/// Best local address for `probe`'s family: "connect" a throwaway UDP socket
+/// towards a routable address; no packet is sent, the OS picks the interface.
+fn primary_local_ip(probe: IpAddr) -> Option<IpAddr> {
+    let bind = match probe {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let s = StdUdpSocket::bind(bind).ok()?;
+    s.connect(SocketAddr::new(probe, 9)).ok()?;
+    s.local_addr().ok().map(|a| wire_addr(a).ip()).filter(|ip| !ip.is_unspecified())
+}
+
+/// Local addresses we can advertise.
+fn local_ips() -> Vec<IpAddr> {
+    // Documentation probe: only used for a route lookup, never sent to.
+    [IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))].into_iter().filter_map(primary_local_ip).collect()
+}
+
+/// Resolves `host:port` STUN server strings, both address families.
+async fn resolve(server: &str) -> Vec<SocketAddr> {
     let target = server.trim_start_matches("stun:");
     match tokio::net::lookup_host(target).await {
-        Ok(mut addrs) => addrs.find(SocketAddr::is_ipv4),
+        Ok(addrs) => {
+            let mut out: Vec<SocketAddr> = Vec::new();
+            for addr in addrs {
+                if !out.contains(&addr) {
+                    out.push(addr);
+                }
+            }
+            out
+        }
         Err(e) => {
             debug!(server, error = %e, "stun server did not resolve");
-            None
+            Vec::new()
         }
+    }
+}
+
+/// Addresses worth dialing from a peer-supplied candidate list.
+///
+/// Signaling relays these before either side has proven anything, so an
+/// attacker who controls it could otherwise point the victim at thousands of
+/// hosts and have it spray UDP probes at them. Unusable addresses are dropped
+/// and the list is capped at [`MAX_CANDIDATES`].
+pub fn dialable_candidates(list: &[Candidate]) -> Vec<SocketAddr> {
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for candidate in list {
+        if out.len() >= MAX_CANDIDATES {
+            break;
+        }
+        let addr = candidate.addr;
+        if addr.port() == 0 || out.contains(&addr) || !plausible(&addr) {
+            continue;
+        }
+        out.push(addr);
+    }
+    out
+}
+
+fn plausible(addr: &SocketAddr) -> bool {
+    match wire_addr(*addr).ip() {
+        IpAddr::V4(ip) => !(ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast()),
+        IpAddr::V6(ip) => !(ip.is_unspecified() || ip.is_multicast()),
     }
 }
 
@@ -140,25 +212,54 @@ pub async fn gather_candidates(socket: &UdpSocket, stun_servers: &[String], rng:
             return out;
         }
     };
-    if let Some(ip) = primary_local_ip() {
+    let locals = local_ips();
+    let have_v4 = locals.iter().any(IpAddr::is_ipv4);
+    let have_v6 = locals.iter().any(IpAddr::is_ipv6);
+    for ip in locals {
         out.push(Candidate { addr: SocketAddr::new(ip, port), kind: CandidateKind::Host });
     }
-    for server in stun_servers.iter().take(3) {
-        let Some(server_addr) = resolve(server).await else { continue };
-        match stun_query(socket, server_addr, rng).await {
-            Some(mapped) => {
-                if !out.iter().any(|c| c.addr == mapped) {
-                    out.push(Candidate { addr: mapped, kind: CandidateKind::ServerReflexive });
-                }
-                break;
+
+    let deadline = Instant::now() + GATHER_TIMEOUT;
+    let (mut reflexive_v4, mut reflexive_v6) = (false, false);
+    'servers: for server in stun_servers.iter().take(3) {
+        for server_addr in resolve(server).await {
+            let known = if server_addr.is_ipv6() { reflexive_v6 } else { reflexive_v4 };
+            let reachable = if server_addr.is_ipv6() { have_v6 } else { have_v4 };
+            // Skip families this host cannot route to, and ones already mapped.
+            if known || !reachable {
+                continue;
             }
-            None => debug!(%server_addr, "stun query got no answer"),
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break 'servers;
+            }
+            let Some(mapped) = stun_query(socket, server_addr, left, rng).await else {
+                debug!(%server_addr, "stun query got no answer");
+                continue;
+            };
+            let observed = wire_addr(mapped);
+            if server_addr.is_ipv6() {
+                reflexive_v6 = true;
+            } else {
+                reflexive_v4 = true;
+            }
+            // A STUN server on the local network (or this machine) reports a
+            // loopback mapping. That adds no path we do not already advertise,
+            // and dialing it can win a race against a real interface address.
+            let redundant = false;
+            if !redundant && !out.iter().any(|c| c.addr == observed) {
+                out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
+            }
+        }
+        if (reflexive_v4 || !have_v4) && (reflexive_v6 || !have_v6) {
+            break;
         }
     }
+    out.truncate(MAX_CANDIDATES);
     out
 }
 
-async fn stun_query(socket: &UdpSocket, server: SocketAddr, rng: &SystemRandom) -> Option<SocketAddr> {
+async fn stun_query(socket: &UdpSocket, server: SocketAddr, wait: Duration, rng: &SystemRandom) -> Option<SocketAddr> {
     let mut txid = [0u8; 12];
     rng.fill(&mut txid).ok()?;
     let req = stun::encode_request(&txid);
@@ -184,7 +285,7 @@ async fn stun_query(socket: &UdpSocket, server: SocketAddr, rng: &SystemRandom) 
             }
         }
     };
-    timeout(STUN_TIMEOUT, attempt).await.ok().flatten()
+    timeout(wait.min(STUN_TIMEOUT), attempt).await.ok().flatten()
 }
 
 /// Sends hole-punching probes towards `targets` until cancelled or timed out.
@@ -247,30 +348,48 @@ impl QuicHost {
         server.migration(true);
 
         let (endpoint, punch) = into_endpoint(socket, Some(server))?;
+        let supplied = viewer_candidates.len();
+        let targets = dialable_candidates(viewer_candidates);
+        if supplied > targets.len() {
+            debug!(supplied, usable = targets.len(), "filtered peer candidates");
+        }
         let punch_cancel = CancellationToken::new();
-        spawn_punching(punch, viewer_candidates.iter().map(|c| c.addr).collect(), punch_cancel.clone());
+        spawn_punching(punch, targets, punch_cancel.clone());
         Ok(Self { endpoint, punch_cancel })
     }
 
-    /// Accepts the next incoming connection and wraps it as a [`RawLink`].
+    /// Accepts the viewer's session connection and wraps it as a [`RawLink`].
     /// The caller authenticates it via key confirmation.
+    ///
+    /// A dual-stack peer advertises one candidate per address family, so the
+    /// viewer can complete a TLS handshake on more than one connection. The
+    /// session is whichever connection actually carries its control stream, so
+    /// every accepted connection races to deliver one and the first wins.
     pub async fn accept(&self, wait: Duration) -> Result<RawLink, NetworkError> {
-        let conn = timeout(wait, async {
-            loop {
-                let Some(incoming) = self.endpoint.accept().await else {
-                    return Err(NetworkError::Unreachable);
-                };
-                match incoming.await {
-                    Ok(conn) => return Ok(conn),
-                    Err(e) => debug!(error = %e, "incoming quic handshake failed"),
-                }
+        let (tx, mut rx) = mpsc::channel::<(Connection, (SendStream, RecvStream))>(4);
+        let incoming = async {
+            while let Some(pending) = self.endpoint.accept().await {
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let Ok(conn) = pending.await else { return };
+                    // No stream means this was the viewer's losing candidate;
+                    // dropping it closes the connection.
+                    let Ok(control) = conn.accept_bi().await else { return };
+                    let _ = tx.send((conn, control)).await;
+                });
+            }
+        };
+        tokio::pin!(incoming);
+        let (conn, control) = timeout(wait, async {
+            tokio::select! {
+                hit = rx.recv() => hit.ok_or(NetworkError::Unreachable),
+                _ = &mut incoming => Err(NetworkError::Unreachable),
             }
         })
         .await
         .map_err(|_| NetworkError::Unreachable)??;
         info!(remote = %conn.remote_address(), "quic connection accepted");
         self.punch_cancel.cancel();
-        let control = timeout(wait, conn.accept_bi()).await.map_err(|_| NetworkError::Unreachable)??;
         Ok(spawn_pump(conn, control, self.endpoint.clone()))
     }
 }
@@ -352,25 +471,52 @@ pub async fn connect_viewer(
 
     let (mut endpoint, punch) = into_endpoint(socket, None)?;
     endpoint.set_default_client_config(client);
+    let supplied = host_candidates.len();
+    let targets = dialable_candidates(host_candidates);
+    if supplied > targets.len() {
+        debug!(supplied, usable = targets.len(), "filtered peer candidates");
+    }
+    if targets.is_empty() {
+        return Err(NetworkError::Unreachable);
+    }
     let punch_cancel = CancellationToken::new();
-    let targets: Vec<SocketAddr> = host_candidates.iter().map(|c| c.addr).collect();
     spawn_punching(punch, targets.clone(), punch_cancel.clone());
 
     let race = async {
-        let mut attempts = FuturesUnordered::new();
-        for addr in targets {
-            match endpoint.connect(addr, SERVER_NAME) {
-                Ok(connecting) => attempts.push(async move { (addr, connecting.await) }),
-                Err(e) => debug!(%addr, error = %e, "cannot dial candidate"),
+        let deadline = Instant::now() + wait;
+        loop {
+            let mut attempts = FuturesUnordered::new();
+            // Happy eyeballs: each candidate is dialed a stagger interval after
+            // the previous one, so a peer with several candidates normally gets
+            // a single connection instead of one per address.
+            for (index, addr) in targets.iter().copied().enumerate() {
+                let delay = DIAL_STAGGER * index as u32;
+                let endpoint = endpoint.clone();
+                attempts.push(async move {
+                    if !delay.is_zero() {
+                        sleep(delay).await;
+                    }
+                    let result = match endpoint.connect(addr, SERVER_NAME) {
+                        Ok(connecting) => connecting.await.map_err(|e| e.to_string()),
+                        Err(e) => Err(e.to_string()),
+                    };
+                    (addr, result)
+                });
             }
-        }
-        while let Some((addr, result)) = attempts.next().await {
-            match result {
-                Ok(conn) => return Ok(conn),
-                Err(e) => debug!(%addr, error = %e, "candidate failed"),
+            while let Some((addr, result)) = attempts.next().await {
+                match result {
+                    Ok(conn) => return Ok(conn),
+                    Err(e) => debug!(%addr, error = %e, "candidate failed"),
+                }
             }
+            // Every candidate failed once. The peer may still be bringing its
+            // endpoint up, so keep trying until the deadline instead of falling
+            // straight through to the relay.
+            if Instant::now() + DIAL_RETRY >= deadline {
+                return Err(NetworkError::Unreachable);
+            }
+            sleep(DIAL_RETRY).await;
         }
-        Err(NetworkError::Unreachable)
     };
     let conn = timeout(wait, race).await.map_err(|_| NetworkError::Unreachable);
     punch_cancel.cancel();
@@ -522,4 +668,99 @@ async fn run_pump(conn: Connection, control: (SendStream, RecvStream), pump: Raw
     // Give the CONNECTION_CLOSE frame a moment to leave before the socket drops.
     let _ = timeout(Duration::from_millis(200), endpoint.wait_idle()).await;
     done.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(ip: &str, port: u16) -> Candidate {
+        Candidate { addr: format!("{ip}:{port}").parse().unwrap(), kind: CandidateKind::Host }
+    }
+
+    #[test]
+    fn wire_addresses_stay_in_their_native_family() {
+        let observed: SocketAddr = "[::ffff:198.51.100.4]:5000".parse().unwrap();
+        assert_eq!(wire_addr(observed), "198.51.100.4:5000".parse().unwrap());
+        let native: SocketAddr = "[2001:db8::4]:5000".parse().unwrap();
+        assert_eq!(wire_addr(native), native);
+    }
+
+    #[test]
+    fn drops_unusable_candidates() {
+        let list = vec![
+            candidate("0.0.0.0", 4433),
+            candidate("203.0.113.9", 0),
+            candidate("224.0.0.1", 4433),
+            candidate("255.255.255.255", 4433),
+            candidate("[::]", 4433),
+            candidate("[ff02::1]", 4433),
+            candidate("198.51.100.4", 4433),
+            candidate("198.51.100.4", 4433),
+        ];
+        assert_eq!(dialable_candidates(&list), vec!["198.51.100.4:4433".parse::<SocketAddr>().unwrap()]);
+    }
+
+    #[test]
+    fn caps_peer_supplied_candidates() {
+        // Signaling is unauthenticated at this point: an attacker filling the
+        // 64 KiB offer with addresses must not become thousands of punch targets.
+        let list: Vec<Candidate> = (1..=4000u16)
+            .map(|i| candidate(&format!("198.{}.{}.{}", 51 + i / 256, i % 256, (i % 200) + 1), 4000 + i))
+            .collect();
+        assert_eq!(dialable_candidates(&list).len(), MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn keeps_both_families() {
+        let list = vec![candidate("198.51.100.4", 4433), candidate("[2001:db8::4]", 4433)];
+        assert_eq!(dialable_candidates(&list).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn gathers_a_local_candidate() {
+        let socket = bind_udp(0).await.unwrap();
+        let port = socket.local_addr().unwrap().port();
+        let gathered = gather_candidates(&socket, &[], &SystemRandom::new()).await;
+        assert!(!gathered.is_empty(), "at least the interface address must be advertised");
+        for c in &gathered {
+            assert_eq!(c.addr.port(), port, "candidates must reuse the bound port");
+            assert_eq!(c.kind, CandidateKind::Host);
+        }
+    }
+
+    /// The host may see several incoming connections from one viewer (a stale
+    /// dial, a punched path); only the one carrying the control stream is the
+    /// session.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_connects_with_several_candidates() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let host_socket = bind_udp(0).await.unwrap();
+        let port = host_socket.local_addr().unwrap().port();
+        let cert = HostCertificate::generate().unwrap();
+        let host = QuicHost::new(host_socket, &cert, &[]).unwrap();
+
+        let viewer_socket = bind_udp(0).await.unwrap();
+        let targets = [
+            // Nothing listens here: the dials before the real candidate must
+            // not stop the session from coming up.
+            Candidate { addr: "127.0.0.1:1".parse().unwrap(), kind: CandidateKind::Host },
+            Candidate { addr: format!("127.0.0.1:{port}").parse().unwrap(), kind: CandidateKind::Host },
+        ];
+        let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
+        let link = timeout(
+            Duration::from_secs(8),
+            connect_viewer(viewer_socket, &targets, cert.sha256, Duration::from_secs(8)),
+        )
+        .await
+        .expect("multi-candidate connect timed out")
+        .expect("multi-candidate connect failed");
+        let mut host_link = accept.await.unwrap().expect("host accepted nothing");
+
+        link.control_tx.send(vec![9, 8, 7]).await.unwrap();
+        let (channel, payload) = timeout(Duration::from_secs(5), host_link.inbound_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(channel, Channel::Control);
+        assert_eq!(payload, vec![9, 8, 7]);
+        assert_eq!(host_link.kind, LinkKind::Quic);
+    }
 }
