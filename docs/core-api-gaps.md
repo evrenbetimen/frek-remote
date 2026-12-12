@@ -93,9 +93,9 @@ decode them, or get frames in a form it can present.
 
 **Today.** Electron gets decoding for free from WebCodecs in the renderer
 (`apps/desktop/src/renderer/lib/videoDecoder.ts`). A Rust or Tauri shell has to bring a decoder:
-VideoToolbox `VTDecompressionSession` on macOS (H.264/H.265, plus AV1 on Apple silicon), Media
-Foundation on Windows (H.264/H.265), and software backends for the rest — OpenH264's decoder API for
-H.264 and dav1d for AV1. Note that the core's `rav1e` dependency is an *encoder* only; it cannot turn
+VideoToolbox `VTDecompressionSession` on macOS (H.264/H.265; hardware AV1 only on M3 and later, so
+M1/M2 Macs need dav1d), Media Foundation on Windows (H.264/H.265), and software backends for the rest
+— OpenH264's decoder API for H.264 and dav1d for AV1. Note that the core's `rav1e` dependency is an *encoder* only; it cannot turn
 received access units into frames. The core already owns the encoders
 (`crates/core_engine/src/encoder/`) but not the decoders.
 
@@ -126,7 +126,8 @@ already handled on the host side, and no test machine with a real GPU-accelerate
 is lost to the shell. `UiSink::video` uses `try_send` (`ipc.rs:190`), so when the 4-slot
 `VIDEO_QUEUE` is full it rejects the **incoming** frame; `viewer::stream_loop` counts that rejection
 (`viewer.rs:352`), requests a keyframe immediately, and rolls the count into the periodic
-`viewer.report` the host's rate controller consumes (`viewer.rs:424`). What is missing is the window
+`WireMessage::ReceiverReport` (`viewer.rs:422`) that the host's rate controller consumes
+(`host.rs:338`). What is missing is the window
 *before* that point: Electron keeps at most 6 frames in flight with its own ack on a message port
 (`apps/desktop/electron/main.ts:17,69`) so its renderer never builds a backlog. A new shell has no
 such signal over the IPC, so it either reimplements the window or renders with growing latency until
@@ -136,8 +137,8 @@ the queue overflow drops frames.
 
 - `UiCommand::ViewerAck { seq: u32 }` — the shell confirms it consumed a frame; the agent holds at
   most N unacked frames and stops feeding the queue past that, instead of relying on overflow.
-- Document `viewer.report { frames_dropped, decode_queue }` as the required feedback channel (it
-  already reaches the host rate controller) so shells do not skip it.
+- Document `viewer.report { frames_dropped, decode_queue }` as the shell-side half of that loop (it
+  is the UI command that feeds `WireMessage::ReceiverReport`) so shells do not skip it.
 
 **Effect.** Makes latency behaviour a property of the core instead of whichever shell is on top.
 
