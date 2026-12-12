@@ -1,4 +1,4 @@
-//! Remoti agent core: capture, encode, end-to-end encrypted QUIC transport
+//! Frek Remote agent core: capture, encode, end-to-end encrypted QUIC transport
 //! with TCP fallback, adaptive rate control and sanitized input injection.
 
 pub mod agent;

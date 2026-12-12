@@ -1,4 +1,4 @@
-//! Protocol definitions shared by the Remoti agent (`core_engine`) and the
+//! Protocol definitions shared by the Frek Remote agent (`core_engine`) and the
 //! signaling service.
 //!
 //! Three layers live here:

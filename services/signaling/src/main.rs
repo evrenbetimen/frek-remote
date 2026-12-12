@@ -11,7 +11,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser, Debug)]
-#[command(name = "remoti-signaling", version, about = "Remoti signaling, STUN and relay service")]
+#[command(name = "remoti-signaling", version, about = "Frek Remote signaling, STUN and relay service")]
 struct Cli {
     /// HTTP/WebSocket listen address (terminate TLS at the load balancer).
     #[arg(long, env = "REMOTI_LISTEN", default_value = "0.0.0.0:8080")]

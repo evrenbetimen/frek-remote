@@ -1,10 +1,14 @@
 {
   "name": "@remoti/desktop",
-  "productName": "Remoti",
+  "productName": "Frek Remote",
   "version": "0.1.0",
   "private": true,
-  "description": "Remoti desktop shell (Electron + React)",
-  "author": "Remoti",
+  "description": "Frek Remote desktop shell (Electron + React)",
+  "author": {
+    "name": "Frek",
+    "url": "https://frek.org"
+  },
+  "homepage": "https://frek.org",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "concurrently -k -n vite,electron \"vite\" \"npm:dev:electron\"",
@@ -32,11 +36,11 @@
     "vitest": "^5.0.4"
   },
   "build": {
-    "appId": "app.remoti.desktop",
+    "appId": "org.frek.remote",
     "directories": {
       "output": "release"
     },
-    "artifactName": "Remoti-${version}-${os}-${arch}.${ext}",
+    "artifactName": "FrekRemote-${version}-${os}-${arch}.${ext}",
     "publish": null,
     "files": [
       "dist-electron/**",
@@ -56,8 +60,8 @@
       "category": "public.app-category.productivity",
       "hardenedRuntime": true,
       "extendInfo": {
-        "NSScreenCaptureUsageDescription": "Remoti needs screen recording to share this screen with a viewer you approve.",
-        "NSAppleEventsUsageDescription": "Remoti needs Accessibility access to apply remote keyboard and mouse input."
+        "NSScreenCaptureUsageDescription": "Frek Remote needs screen recording to share this screen with a viewer you approve.",
+        "NSAppleEventsUsageDescription": "Frek Remote needs Accessibility access to apply remote keyboard and mouse input."
       },
       "minimumSystemVersion": "12.3",
       "target": [

@@ -19,7 +19,7 @@ export function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <span className="brand">Remoti</span>
+        <span className="brand">Frek Remote</span>
         <div className="topbar-actions">
           <span className={`status ${state.online ? 'online' : 'offline'}`}>
             <span className="dot" />

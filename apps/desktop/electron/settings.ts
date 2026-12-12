@@ -22,7 +22,7 @@ export function normalizeSignalingUrl(input: string): { url: string } | { error:
   try {
     url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `wss://${raw}`);
   } catch {
-    return { error: 'Geçerli bir adres girin, örneğin wss://remoti.example.com/ws' };
+    return { error: 'Geçerli bir adres girin, örneğin wss://signal.frek.org/ws' };
   }
   if (url.protocol === 'https:') url.protocol = 'wss:';
   else if (url.protocol === 'http:') url.protocol = 'ws:';
