@@ -145,9 +145,29 @@ fn free_bytes(dir: &Path) -> Option<u64> {
     Some(block.saturating_mul(stat.f_bavail as u64))
 }
 
-/// No free-space probe on Windows yet: a full disk surfaces on the write itself,
-/// which the transfer reports as a disk error. Later than on unix, but visible.
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn free_bytes(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows::core::PCWSTR;
+
+    // The probe must name a directory that exists: walk up until one does, so a
+    // not-yet-created destination still reports the volume it will live on.
+    let mut probe = dir;
+    while !probe.exists() {
+        probe = probe.parent()?;
+    }
+    let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free = 0u64;
+    // SAFETY: `wide` is NUL-terminated and `free` outlives the call.
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide.as_ptr()), Some(&mut free), None, None) }.ok()?;
+    Some(free)
+}
+
+/// Platforms with neither `statvfs` nor a Windows probe get no check: a full
+/// disk then surfaces on the write itself, which the transfer reports as a disk
+/// error. Visible, but later than a refusal.
+#[cfg(not(any(unix, windows)))]
 fn free_bytes(_dir: &Path) -> Option<u64> {
     None
 }
