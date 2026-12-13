@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../agent/transport.dart';
+import '../agent/video_decoder.dart';
 import '../launch_options.dart';
 import '../state/app_model.dart';
 import '../state/settings.dart';
@@ -18,12 +19,14 @@ class FrekApp extends StatefulWidget {
   const FrekApp({
     required this.transportFactory,
     required this.settings,
+    this.decoderFactory,
     required this.peers,
     required this.options,
     super.key,
   });
 
   final AgentTransportFactory transportFactory;
+  final VideoDecoderFactory? decoderFactory;
   final SignalingSettings settings;
   final PeerHistory peers;
   final LaunchOptions options;
@@ -46,6 +49,7 @@ class _FrekAppState extends State<FrekApp> {
       peers: widget.peers,
       signalingUrlOverride: widget.options.signalingUrl,
       extraAgentArgs: widget.options.agentArgs,
+      decoderFactory: widget.decoderFactory,
     );
     _model.addListener(_onModelChanged);
     unawaited(_model.initialize());
@@ -79,6 +83,8 @@ class _FrekAppState extends State<FrekApp> {
       'bitrate=${_model.linkStats.bitrateBps}',
       'fps=${_model.linkStats.fps}',
       'frames=${_model.stream.frames}',
+      'decoded=${_model.decodedFrames}',
+      'texture=${_model.videoTextureId ?? '-'}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;

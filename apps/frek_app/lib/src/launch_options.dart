@@ -43,38 +43,40 @@ class LaunchOptions {
     var autoHost = false;
     Duration? exitAfter;
 
-    String? readValue(int index, String flag) {
-      final arg = args[index];
+    /// The value of a `--flag value` or `--flag=value` option; `i` is advanced
+    /// past the value only when it was a separate argument.
+    String? readValue(int i, String flag, void Function(int) setNext) {
+      final arg = args[i];
       if (arg.startsWith('$flag=')) return arg.substring(flag.length + 1);
-      return index + 1 < args.length ? args[index + 1] : null;
+      if (i + 1 < args.length) {
+        setNext(i + 1);
+        return args[i + 1];
+      }
+      return null;
     }
 
     for (var i = 0; i < args.length; i++) {
+      var next = i;
+      String? take(String flag) => readValue(i, flag, (value) => next = value);
       switch (args[i].split('=').first) {
         case '--agent':
-          agentPath = readValue(i, '--agent');
-          i++;
+          agentPath = take('--agent');
         case '--signaling':
-          signalingUrl = readValue(i, '--signaling');
-          i++;
+          signalingUrl = take('--signaling');
         case '--repo':
-          repoRoot = readValue(i, '--repo');
-          i++;
+          repoRoot = take('--repo');
         case '--auto-connect':
-          autoConnect = readValue(i, '--auto-connect');
-          i++;
+          autoConnect = take('--auto-connect');
         case '--password':
-          autoPassword = readValue(i, '--password');
-          i++;
+          autoPassword = take('--password');
         case '--capture':
-          capture = readValue(i, '--capture');
-          i++;
+          capture = take('--capture');
         case '--auto-host':
           autoHost = true;
         case '--exit-after':
-          exitAfter = Duration(seconds: int.tryParse(readValue(i, '--exit-after') ?? '') ?? 0);
-          i++;
+          exitAfter = Duration(seconds: int.tryParse(take('--exit-after') ?? '') ?? 0);
       }
+      i = next;
     }
     return LaunchOptions(
       agentPath: agentPath,
