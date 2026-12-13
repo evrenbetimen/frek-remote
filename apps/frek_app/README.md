@@ -66,6 +66,7 @@ above it changes.
 | `stats` | bitrate / fps / RTT / loss tiles |
 | `permissions` | Screen Recording and Accessibility rows |
 | `control` | the "allow remote control" switch |
+| `file` | one transfer row: name, byte count, speed, and the core's verdict |
 | `error` | status bar error count, activity log, `ended` on bad credentials |
 
 | UI action | Command |
@@ -76,10 +77,29 @@ above it changes.
 | Bağlan / Bağlantıyı kes | `viewer.connect { deviceId, password, codecs }` / `viewer.disconnect` |
 | İzinleri iste | `permissions.request` |
 | Anahtar kare | `viewer.requestKeyframe` |
+| Dosya gönder (viewer / host) | `viewer.sendFile { path }` / `host.sendFile { path }` |
+| a row's cancel button | `file.cancel { id, role }` |
 | every second while streaming | `viewer.report { framesDropped, decodeQueue }` |
 
 Unknown event types are ignored rather than fatal, so a newer agent cannot take
 the shell down.
+
+## File transfer
+
+The transfer section sits under the session strip and shows one row per transfer:
+the direction, the name, the bytes the core reported over the size it reported, a
+rate measured between those byte counts (never a guess), and the verdict —
+`Kaydedildi · <path>` for a stored file, `Reddedildi`/`Başarısız` with the
+receiver's own reason, `İptal edildi` for a cancel. Nothing is optimistic: a row
+appears when the core's first `file` event arrives, the bar is indeterminate
+until the core reports a total, and pressing cancel only marks the row
+"iptal isteniyor…" until the core answers. The controls are deliberately not
+keyboard-focusable, so using the panel never takes the keyboard off the stage.
+
+Files are offered with the native `file_selector` panel. Received files go to
+`~/Downloads/Frek Remote` (the core's `--recv-dir` default). File transfer needs a
+direct QUIC link: when the session is relay-only the panel says so and offers no
+send button, instead of starting a transfer the relay would refuse.
 
 ## Development
 
@@ -150,7 +170,8 @@ FREK_E2E=1 flutter test test/real_session_test.dart
 ### Dev switches
 
 `--signaling <url>`, `--agent <path>`, `--capture auto|synthetic`,
-`--auto-host`, `--auto-connect <id> --password <pw>`, `--exit-after <seconds>`.
+`--auto-host`, `--auto-connect <id> --password <pw>`, `--send-file <path>`,
+`--audio`, `--select-display <id>`, `--exit-after <seconds>`.
 They call the same model methods the buttons call, so a scripted run is a real
 session; `[selfcheck]` lines on stdout record every state transition.
 
