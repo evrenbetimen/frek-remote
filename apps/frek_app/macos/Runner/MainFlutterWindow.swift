@@ -2,6 +2,8 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  private let menuBar = MenuBarBridge()
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     self.contentViewController = flutterViewController
@@ -24,6 +26,7 @@ class MainFlutterWindow: NSWindow {
       calibratedRed: 0.106, green: 0.125, blue: 0.153, alpha: 1)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
+    menuBar.attach(to: flutterViewController)
 
     // Come to the front on launch, including scripted runs.
     self.makeKeyAndOrderFront(nil)

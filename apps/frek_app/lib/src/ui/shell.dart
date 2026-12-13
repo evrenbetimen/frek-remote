@@ -11,6 +11,7 @@ import 'theme.dart';
 import 'widgets/common.dart';
 import 'widgets/connect_panel.dart';
 import 'widgets/host_panel.dart';
+import 'widgets/preferences_dialog.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/stage.dart';
 import 'widgets/top_bar.dart';
@@ -31,6 +32,8 @@ class _ShellScreenState extends State<ShellScreen> {
     _deviceId.dispose();
     super.dispose();
   }
+
+  Future<void> _openPreferences(AppModel model) => showPreferencesDialog(context, model);
 
   Future<void> _editServer(AppModel model) async {
     final controller = TextEditingController(text: model.signalingUrl);
@@ -115,7 +118,10 @@ class _ShellScreenState extends State<ShellScreen> {
     final shell = Scaffold(
       body: Column(
         children: [
-          TopBar(onEditServer: () => _editServer(model)),
+          TopBar(
+            onEditServer: () => _editServer(model),
+            onPreferences: () => _openPreferences(model),
+          ),
           Expanded(
             child: Padding(
               padding: const EdgeInsets.all(12),

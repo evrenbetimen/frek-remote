@@ -115,7 +115,20 @@ void main() {
 
   test('boots the agent, asks for permissions and reports readiness', () async {
     await boot();
-    expect(spawnedArgs.single, ['--signaling', defaultSignalingUrl, '--log-format', 'text']);
+    expect(spawnedArgs.single, [
+      '--signaling',
+      defaultSignalingUrl,
+      // The stream preference the agent is told at startup; the defaults are
+      // the core's own (any codec, 20 Mbit/s, 60 fps).
+      '--codec',
+      'auto',
+      '--max-bitrate-kbps',
+      '20000',
+      '--max-fps',
+      '60',
+      '--log-format',
+      'text',
+    ]);
     expect(model.agentReady, isTrue);
     expect(transport.sent.first, {'type': 'permissions.check'});
 
@@ -245,7 +258,18 @@ void main() {
     expect(error, isNull);
     expect(transport.closed, isTrue);
     expect(spawnedArgs.length, 2);
-    expect(spawnedArgs.last, ['--signaling', 'ws://127.0.0.1:8787/ws', '--log-format', 'text']);
+    expect(spawnedArgs.last, [
+      '--signaling',
+      'ws://127.0.0.1:8787/ws',
+      '--codec',
+      'auto',
+      '--max-bitrate-kbps',
+      '20000',
+      '--max-fps',
+      '60',
+      '--log-format',
+      'text',
+    ]);
     expect(model.signalingUrl, 'ws://127.0.0.1:8787/ws');
 
     final rejected = await model.setSignalingUrl('ws://example.com');
