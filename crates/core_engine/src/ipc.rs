@@ -75,9 +75,15 @@ pub enum UiCommand {
     /// Offer a local file to the host (viewer role).
     #[serde(rename = "viewer.sendFile")]
     ViewerSendFile { path: String },
-    /// Abandon transfer `id` in whichever role owns it.
+    /// Abandon transfer `id`. Ids are per session and per role, so naming the
+    /// role is optional: absent, both roles are asked and the one that does not
+    /// own the id does nothing.
     #[serde(rename = "file.cancel")]
-    FileCancel { id: u64 },
+    FileCancel {
+        id: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<SessionRole>,
+    },
     #[serde(rename = "permissions.check")]
     PermissionsCheck,
     #[serde(rename = "permissions.request")]
@@ -94,7 +100,7 @@ fn default_codecs() -> Vec<VideoCodec> {
     vec![VideoCodec::H264]
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionRole {
     Host,
@@ -425,6 +431,18 @@ pub async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<UiC
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shell may cancel without saying which role owns the transfer (the
+    /// pre-existing shape), or name it to keep ids from two roles apart.
+    #[test]
+    fn file_cancel_accepts_an_optional_role() {
+        let without: UiCommand = serde_json::from_str(r#"{"type":"file.cancel","id":7}"#).unwrap();
+        assert!(matches!(without, UiCommand::FileCancel { id: 7, role: None }));
+        let named: UiCommand = serde_json::from_str(r#"{"type":"file.cancel","id":7,"role":"viewer"}"#).unwrap();
+        assert!(matches!(named, UiCommand::FileCancel { id: 7, role: Some(SessionRole::Viewer) }));
+        let host: UiCommand = serde_json::from_str(r#"{"type":"file.cancel","id":1,"role":"host"}"#).unwrap();
+        assert!(matches!(host, UiCommand::FileCancel { id: 1, role: Some(SessionRole::Host) }));
+    }
 
     #[test]
     fn shell_input_envelopes_parse() {
