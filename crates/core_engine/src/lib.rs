@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod audio;
 pub mod capture;
+pub mod clipboard;
 pub mod color;
 pub mod congestion;
 pub mod crypto;
