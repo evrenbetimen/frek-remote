@@ -60,12 +60,13 @@ pub fn spawn(
     params: Arc<StreamParams>,
     out: mpsc::Sender<StreamOutput>,
     audio: bool,
+    display: Option<u32>,
 ) -> std::io::Result<(JoinHandle<()>, Option<AudioChunks>)> {
     // The capturer owns the audio stream, so the pipeline thread hands its
     // receiver back once capture is open.
     let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(1);
     let handle = std::thread::Builder::new().name("remoti-capture".into()).spawn(move || {
-        if let Err(msg) = pipeline(backend, codec, &params, &out, audio, audio_tx) {
+        if let Err(msg) = pipeline(backend, codec, &params, &out, audio, audio_tx, display) {
             warn!(error = %msg, "capture pipeline stopped");
             let _ = out.blocking_send(StreamOutput::Fatal(msg));
         }
@@ -80,8 +81,9 @@ fn pipeline(
     out: &mpsc::Sender<StreamOutput>,
     audio: bool,
     audio_tx: std::sync::mpsc::SyncSender<Option<AudioChunks>>,
+    display: Option<u32>,
 ) -> Result<(), String> {
-    let mut capturer = capture::open_with(backend, audio).map_err(|e| e.to_string())?;
+    let mut capturer = capture::open_display(backend, audio, display).map_err(|e| e.to_string())?;
     let _ = audio_tx.send(capturer.take_audio());
     let mut encoder =
         encoder::create(codec, params.bitrate_bps.load(Ordering::Relaxed), params.fps.load(Ordering::Relaxed))
@@ -113,7 +115,7 @@ fn pipeline(
                 // Desktop switch / resolution change: rebuild the capturer.
                 warn!("capture access lost; reopening");
                 std::thread::sleep(Duration::from_millis(200));
-                capturer = capture::open_with(backend, audio).map_err(|e| e.to_string())?;
+                capturer = capture::open_display(backend, audio, display).map_err(|e| e.to_string())?;
                 tracker.reset();
                 params.request_keyframe();
                 continue;

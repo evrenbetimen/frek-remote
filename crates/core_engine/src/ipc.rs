@@ -38,6 +38,9 @@ pub enum UiCommand {
     HostRotatePassword,
     #[serde(rename = "host.setControl")]
     HostSetControl { allowed: bool },
+    /// Capture a different display (a `Display::id` from the `displays` event).
+    #[serde(rename = "host.selectDisplay")]
+    HostSelectDisplay { id: u32 },
     /// Turn system-audio sending on or off for a live host session.
     #[serde(rename = "host.setAudio")]
     HostSetAudio { enabled: bool },
@@ -140,6 +143,10 @@ pub enum UiEvent {
     },
     #[serde(rename = "control")]
     Control { allowed: bool },
+    /// Displays the host can capture, and the one currently selected. Sent when
+    /// hosting starts and whenever the selection changes.
+    #[serde(rename = "displays")]
+    Displays { displays: Vec<DisplayInfo>, selected: u32 },
     /// Whether audio is flowing, and why not when it is not. Sent once per
     /// session so the UI never has to guess.
     #[serde(rename = "audio")]
@@ -193,7 +200,17 @@ pub fn webcodecs_codec(codec: VideoCodec) -> &'static str {
     }
 }
 
-#[derive(Debug, Clone)]
+/// One entry in the `displays` event. Deliberately flat and boring: a picker
+/// only needs a label, a size and a flag.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DisplayInfo {
+    pub id: u32,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
 pub struct VideoPacket {
     pub pts_us: u64,
     pub seq: u32,
@@ -400,5 +417,29 @@ mod tests {
             Some(UiCommand::ViewerInput { event: InputEvent::MouseMove { x, y } }) => assert_eq!((x, y), (0.5, 0.25)),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// The shell and the agent are separate processes, so the two shapes this
+    /// unit adds have to survive the JSON boundary with the names the shell
+    /// expects.
+    #[test]
+    fn display_shapes_cross_the_ipc_boundary() {
+        let event = UiEvent::Displays {
+            displays: vec![DisplayInfo {
+                id: 3,
+                name: "Primary display".into(),
+                width: 1920,
+                height: 1080,
+                primary: true,
+            }],
+            selected: 3,
+        };
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(json.contains("\"type\":\"displays\""), "{json}");
+        assert!(json.contains("\"selected\":3"), "{json}");
+        assert!(json.contains("\"primary\":true"), "{json}");
+
+        let command: UiCommand = serde_json::from_str("{\"type\":\"host.selectDisplay\",\"id\":7}").unwrap();
+        assert!(matches!(command, UiCommand::HostSelectDisplay { id: 7 }));
     }
 }
