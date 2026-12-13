@@ -71,6 +71,9 @@ fn spawn_agent(server: &Server, force_relay: bool) -> Agent {
         data_dir: None,
         ephemeral_identity: true,
         force_relay,
+        // Audio is off by default and this machine may have no output device;
+        // the video assertions are what this test is about.
+        audio: false,
     };
     let (sink, out) = ui_channel();
     let (tx, rx) = mpsc::channel(64);

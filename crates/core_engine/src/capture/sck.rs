@@ -14,6 +14,7 @@ use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2_core_audio_types::AudioBufferList;
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
@@ -54,10 +55,17 @@ struct Slot {
     stopped: bool,
 }
 
+/// PCM chunks handed from the SCK callback to the encoder thread, or the error
+/// that stopped capture.
+type AudioSink = mpsc::SyncSender<Result<Vec<f32>, crate::audio::DeviceError>>;
+
 #[derive(Default)]
 struct Shared {
     slot: Mutex<Slot>,
     ready: Condvar,
+    /// Present only when the stream was opened with audio enabled. Bounded so a
+    /// stalled consumer drops audio instead of growing the buffer.
+    audio: Mutex<Option<AudioSink>>,
 }
 
 impl Shared {
@@ -108,6 +116,17 @@ define_class!(
     unsafe impl SCStreamOutput for StreamOutput {
         #[unsafe(method(stream:didOutputSampleBuffer:ofType:))]
         unsafe fn stream_did_output(&self, _stream: &SCStream, sample: &CMSampleBuffer, kind: SCStreamOutputType) {
+            if kind == SCStreamOutputType::Audio {
+                // SAFETY: SCK hands us a live audio sample buffer for this call.
+                if let Some(pcm) = unsafe { audio_samples(sample) }
+                    && let Ok(slot) = self.ivars().audio.lock()
+                    && let Some(tx) = slot.as_ref()
+                {
+                    // Never block the capture queue on a slow consumer.
+                    let _ = tx.try_send(Ok(pcm));
+                }
+                return;
+            }
             if kind != SCStreamOutputType::Screen {
                 return;
             }
@@ -130,6 +149,92 @@ impl StreamOutput {
         let this = Self::alloc().set_ivars(shared);
         // SAFETY: NSObject's designated initialiser.
         unsafe { msg_send![super(this), init] }
+    }
+}
+
+/// Whether this macOS exposes the ScreenCaptureKit audio API (13 and later).
+///
+/// # Safety
+/// `config` must be a live `SCStreamConfiguration`.
+unsafe fn supports_audio(config: &SCStreamConfiguration) -> bool {
+    use objc2::runtime::Sel;
+    let responds: bool = unsafe { msg_send![config, respondsToSelector: Sel::register(c"setCapturesAudio:")] };
+    responds
+}
+
+/// Interleaved `f32` from an SCK audio sample buffer.
+///
+/// SCK delivers planar float samples at the requested rate. Planar channels are
+/// interleaved here so the rest of the pipeline sees one layout.
+///
+/// # Safety
+/// `sample` must be a live sample buffer handed to a stream output callback.
+unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
+    let mut needed = 0usize;
+    let mut block: *mut objc2_core_media::CMBlockBuffer = std::ptr::null_mut();
+    // SAFETY: a null list asks the framework for the size it needs.
+    let status = unsafe {
+        sample.audio_buffer_list_with_retained_block_buffer(
+            &mut needed,
+            std::ptr::null_mut(),
+            0,
+            None,
+            None,
+            0,
+            &mut block,
+        )
+    };
+    if !block.is_null() {
+        // The first call may still hand one back; only the second owns samples.
+        drop(unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(block)) });
+        block = std::ptr::null_mut();
+    }
+    if status != 0 || needed == 0 {
+        return None;
+    }
+    // AudioBufferList is variable length: one AudioBuffer plus any extras.
+    let mut storage = vec![0u8; needed];
+    let list = storage.as_mut_ptr().cast::<AudioBufferList>();
+    // SAFETY: `storage` holds at least `needed` bytes, as the framework reported.
+    let status = unsafe {
+        sample.audio_buffer_list_with_retained_block_buffer(
+            std::ptr::null_mut(),
+            list,
+            needed,
+            None,
+            None,
+            0,
+            &mut block,
+        )
+    };
+    if status != 0 || block.is_null() {
+        return None;
+    }
+    // Owns the samples until the copy below is finished.
+    let _block = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(block)?) };
+
+    // SAFETY: the framework filled `list` with `mNumberBuffers` descriptors whose
+    // data pointers stay valid while the retained block buffer is alive.
+    unsafe {
+        let list = &*list;
+        let count = list.mNumberBuffers as usize;
+        let buffers = std::slice::from_raw_parts(list.mBuffers.as_ptr(), count);
+        let frames = buffers.iter().map(|b| b.mDataByteSize as usize / std::mem::size_of::<f32>()).max().unwrap_or(0);
+        if frames == 0 {
+            return None;
+        }
+        let mut out = Vec::with_capacity(frames * count);
+        for i in 0..frames {
+            for b in buffers {
+                let data = b.mData.cast::<f32>();
+                if data.is_null() {
+                    out.push(0.0);
+                } else {
+                    out.push(*data.add(i));
+                }
+            }
+        }
+        Some(out)
     }
 }
 
@@ -157,6 +262,7 @@ pub struct SckCapturer {
     shared: Arc<Shared>,
     size: (u32, u32),
     last_seq: u64,
+    audio_rx: Option<mpsc::Receiver<Result<Vec<f32>, crate::audio::DeviceError>>>,
 }
 
 // SAFETY: SCStream and the output object are thread-safe Objective-C
@@ -164,7 +270,9 @@ pub struct SckCapturer {
 unsafe impl Send for SckCapturer {}
 
 impl SckCapturer {
-    pub fn new() -> Result<Self, CaptureError> {
+    /// Opens the display, optionally with system audio attached to the same
+    /// SCK stream: one capture path and one Screen Recording permission.
+    pub fn new_with_audio(audio: bool) -> Result<Self, CaptureError> {
         // SAFETY: CoreGraphics display queries.
         let (main, width, height) = unsafe {
             let id = CGMainDisplayID();
@@ -203,7 +311,21 @@ impl SckCapturer {
             chosen.or_else(|| displays.firstObject()).ok_or(CaptureError::Os("no display to capture".into()))?
         };
 
+        // The audio selectors arrived in macOS 13. Check before promising audio:
+        // on Monterey the video path must still work, without audio.
+        // SAFETY: a throwaway configuration object used only for the check.
+        let audio_attached = audio && unsafe { supports_audio(&SCStreamConfiguration::new()) };
+
         let shared = Arc::new(Shared::default());
+        let audio_rx = if audio_attached {
+            let (tx, rx): (AudioSink, _) = mpsc::sync_channel(16);
+            if let Ok(mut slot) = shared.audio.lock() {
+                *slot = Some(tx);
+            }
+            Some(rx)
+        } else {
+            None
+        };
         let output = StreamOutput::new(shared.clone());
         let queue = DispatchQueue::new("app.remoti.capture", None);
         let w = u32::try_from(width).unwrap_or(0) & !1;
@@ -223,6 +345,14 @@ impl SckCapturer {
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
             config.setShowsCursor(true);
             config.setQueueDepth(3);
+            if audio_attached {
+                // 48 kHz stereo interleaved downstream; excluding our own
+                // process keeps the viewer's playback out of the capture loop.
+                config.setCapturesAudio(true);
+                config.setSampleRate(48_000);
+                config.setChannelCount(2);
+                config.setExcludesCurrentProcessAudio(true);
+            }
             let stream = SCStream::initWithFilter_configuration_delegate(SCStream::alloc(), &filter, &config, None);
             stream
                 .addStreamOutput_type_sampleHandlerQueue_error(
@@ -231,6 +361,15 @@ impl SckCapturer {
                     Some(&queue),
                 )
                 .map_err(|e| CaptureError::Os(format!("add stream output: {}", e.localizedDescription())))?;
+            if audio_attached {
+                stream
+                    .addStreamOutput_type_sampleHandlerQueue_error(
+                        ProtocolObject::from_ref(&*output),
+                        SCStreamOutputType::Audio,
+                        Some(&queue),
+                    )
+                    .map_err(|e| CaptureError::Os(format!("add audio output: {}", e.localizedDescription())))?;
+            }
             stream
         };
 
@@ -242,11 +381,15 @@ impl SckCapturer {
         unsafe { stream.startCaptureWithCompletionHandler(Some(&started)) };
         wait_error(&rx, "start capture")?;
         debug!(width = w, height = h, "ScreenCaptureKit stream started");
-        Ok(Self { stream, _output: output, _queue: queue, shared, size: (w, h), last_seq: 0 })
+        Ok(Self { stream, _output: output, _queue: queue, shared, size: (w, h), last_seq: 0, audio_rx })
     }
 }
 
 impl ScreenCapturer for SckCapturer {
+    fn take_audio(&mut self) -> Option<crate::audio::device::AudioChunks> {
+        self.audio_rx.take()
+    }
+
     fn size(&self) -> (u32, u32) {
         self.size
     }

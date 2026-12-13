@@ -41,6 +41,9 @@ pub struct AgentConfig {
     pub data_dir: Option<PathBuf>,
     pub ephemeral_identity: bool,
     pub force_relay: bool,
+    /// Carry system audio. Off by default: it needs a permission grant on
+    /// macOS and costs bandwidth, so enabling it is a deliberate act.
+    pub audio: bool,
 }
 
 struct HostState {
@@ -242,6 +245,7 @@ impl Agent {
             stun: self.stun.clone(),
             udp_port: 0,
             force_relay: self.cfg.force_relay,
+            audio: self.cfg.audio,
             codecs,
             cancel: cancel.clone(),
         };
@@ -355,6 +359,7 @@ impl Agent {
             capture: self.cfg.capture,
             codec: self.cfg.codec,
             rate: self.cfg.rate,
+            audio: self.cfg.audio,
             allow_control: h.allow_control.subscribe(),
             cancel: cancel.clone(),
         };
