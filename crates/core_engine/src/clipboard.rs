@@ -71,6 +71,17 @@ impl Gate {
     }
 }
 
+/// Whether an incoming value may be applied.
+///
+/// The send side caps what it offers, but the receiver must enforce the same
+/// bound: a buggy or hostile peer inside an authenticated session could
+/// otherwise push an arbitrarily large string at the control stream. The record
+/// is already bounded by `MAX_RECORD` before decoding, so this is a belief
+/// check on top of that, and it keeps the pasteboard across a known limit.
+pub fn accept_incoming(text: &str) -> bool {
+    text.len() <= MAX_CLIPBOARD_BYTES
+}
+
 fn hash(text: &str) -> u64 {
     // FNV-1a: enough to spot an unchanged clipboard, and not a secret.
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -125,6 +136,14 @@ mod tests {
         // Exactly at the cap is allowed.
         let at_cap = "y".repeat(MAX_CLIPBOARD_BYTES);
         assert_eq!(gate.offer(&at_cap, t0), Offer::Queued);
+    }
+
+    /// The receiver refuses anything the sender's cap would have refused.
+    #[test]
+    fn incoming_values_are_capped() {
+        assert!(accept_incoming("small"));
+        assert!(accept_incoming(&"y".repeat(MAX_CLIPBOARD_BYTES)));
+        assert!(!accept_incoming(&"y".repeat(MAX_CLIPBOARD_BYTES + 1)));
     }
 
     /// Applying a value from the peer must not echo it back.
