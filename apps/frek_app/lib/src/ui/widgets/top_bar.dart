@@ -5,6 +5,7 @@ library;
 import 'package:flutter/material.dart';
 
 import '../../agent/transport.dart';
+import '../../app_version.dart';
 import '../app_scope.dart';
 import '../theme.dart';
 import 'common.dart';
@@ -48,7 +49,10 @@ class TopBar extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   Text(
-                    model.agentVersion.isEmpty ? 'eşler arası uzak masaüstü' : 'v${model.agentVersion}',
+                    switch (appVersion ?? model.agentVersion) {
+                      final version when version.isNotEmpty => 'v$version',
+                      _ => 'eşler arası uzak masaüstü',
+                    },
                     style: const TextStyle(fontSize: 11.5, color: FrekColors.textMuted),
                   ),
                 ],
