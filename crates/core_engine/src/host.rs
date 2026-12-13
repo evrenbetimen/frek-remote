@@ -172,8 +172,8 @@ async fn establish(
     };
     info!(?codec, "negotiated video codec");
     let rng = SystemRandom::new();
-    let socket = network::bind_udp(ctx.udp_port).await?;
-    let candidates = network::gather_candidates(&socket, &ctx.stun, &rng).await;
+    let sockets = network::bind_udp(ctx.udp_port).await?;
+    let candidates = network::gather_candidates(&sockets, &ctx.stun, &rng).await;
     debug!(?candidates, "host candidates");
     let cert = HostCertificate::generate()?;
     let (answer, secrets) = match handshake::host_respond(
@@ -198,7 +198,7 @@ async fn establish(
     // Start listening before the answer goes out: the viewer dials the instant
     // it has the candidates, and a packet that arrives at a closed port makes
     // the kernel answer with ICMP unreachable, killing that dial.
-    let quic = network::QuicHost::new(socket, &cert, &offer.candidates)?;
+    let quic = network::QuicHost::new(sockets, &cert, &offer.candidates)?;
     send_peer(&ctx.signaling, viewer, &session, &PeerSignal::Answer(answer)).await?;
 
     // Race direct QUIC against a relay allocation the viewer may request.
