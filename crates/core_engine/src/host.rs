@@ -343,6 +343,16 @@ async fn stream_loop(
         }
     }
 
+    // Clipboard: the host is the authority on its own clipboard, so its side
+    // always sends; whatever the viewer sends is applied locally.
+    let clip_gate = Arc::new(std::sync::Mutex::new(crate::clipboard::Gate::default()));
+    let clip_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    if let Err(e) =
+        crate::clipboard::spawn_watcher(link.sender.clone(), ctx.cancel.clone(), clip_gate.clone(), clip_allowed)
+    {
+        debug!(error = %e, "clipboard watcher did not start");
+    }
+
     let mut tick = interval(CONTROL_TICK);
     let mut seq = 0u64;
     let mut last_report = (0u32, 0u16);
@@ -384,6 +394,13 @@ async fn stream_loop(
                 match msg {
                     WireMessage::Input(ev) => forward(&input_tx, sanitizer.process(ev, Instant::now())),
                     WireMessage::KeyframeRequest => params.request_keyframe(),
+                    WireMessage::Clipboard { text } => {
+                        tracing::debug!(bytes = text.len(), "clipboard received");
+                        crate::clipboard::platform::write_text(&text);
+                        if let Ok(mut gate) = clip_gate.lock() {
+                            gate.mark_applied(&text);
+                        }
+                    }
                     WireMessage::ReceiverReport { frames_dropped, decode_queue, .. } => last_report = (frames_dropped, decode_queue),
                     WireMessage::Ping { nonce, sent_us } => link.sender.send(&WireMessage::Pong { nonce, sent_us }).await?,
                     WireMessage::Pong { sent_us, .. } => {

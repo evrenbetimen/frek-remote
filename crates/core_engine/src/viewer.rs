@@ -320,6 +320,19 @@ async fn stream_loop(
     let mut audio_last_packet: Option<Instant> = None;
     let mut audio_reported = (audio_enabled, false, None::<String>);
     ctx.ui.event(UiEvent::Audio { role: SessionRole::Viewer, enabled: audio_enabled, capturing: false, reason: None });
+    // Clipboard: applied whatever the host sends, but only sent while the host
+    // has granted control, so a viewer cannot push into a host that revoked it.
+    let clip_gate = Arc::new(std::sync::Mutex::new(crate::clipboard::Gate::default()));
+    let clip_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Err(e) = crate::clipboard::spawn_watcher(
+        link.sender.clone(),
+        ctx.cancel.clone(),
+        clip_gate.clone(),
+        clip_allowed.clone(),
+    ) {
+        debug!(error = %e, "clipboard watcher did not start");
+    }
+
     let mut bytes_window = 0u64;
     let mut frames_window = 0u32;
     let mut window_start = Instant::now();
@@ -400,7 +413,17 @@ async fn stream_loop(
                         codec = c;
                         ctx.ui.event(UiEvent::VideoConfig { codec: webcodecs_codec(c), width, height, fps });
                     }
-                    WireMessage::ControlPermission { allowed } => ctx.ui.event(UiEvent::Control { allowed }),
+                    WireMessage::ControlPermission { allowed } => {
+                        clip_allowed.store(allowed, std::sync::atomic::Ordering::Relaxed);
+                        ctx.ui.event(UiEvent::Control { allowed });
+                    }
+                    WireMessage::Clipboard { text } => {
+                        tracing::debug!(bytes = text.len(), "clipboard received");
+                        crate::clipboard::platform::write_text(&text);
+                        if let Ok(mut gate) = clip_gate.lock() {
+                            gate.mark_applied(&text);
+                        }
+                    }
                     WireMessage::Ping { nonce, sent_us } => {
                         if link.sender.send(&WireMessage::Pong { nonce, sent_us }).await.is_err() {
                             break StreamEnd::PathLost("send failed".into());

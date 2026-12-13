@@ -70,6 +70,11 @@ pub enum WireMessage {
     /// Audio rides its own QUIC stream. Appended last so no existing variant
     /// tag moves: postcard encodes variants by position.
     AudioFrame(AudioFrame),
+    /// Text clipboard, in either direction. Control data: it travels on the
+    /// reliable, ordered control stream and is capped by the sender.
+    Clipboard {
+        text: String,
+    },
 }
 
 impl WireMessage {
@@ -115,5 +120,6 @@ mod tests {
         assert_eq!(tag(&WireMessage::Bye { reason: String::new() }), 9);
         // New messages go after every existing one.
         assert_eq!(tag(&WireMessage::AudioFrame(AudioFrame { seq: 0, pts_us: 0, data: Bytes(vec![]) })), 10);
+        assert_eq!(tag(&WireMessage::Clipboard { text: String::new() }), 11);
     }
 }
