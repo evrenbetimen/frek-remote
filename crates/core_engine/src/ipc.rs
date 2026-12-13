@@ -216,6 +216,10 @@ pub enum UiEvent {
     #[serde(rename = "stats")]
     Stats {
         role: SessionRole,
+        /// Share of native resolution actually being sent: 100 when the link
+        /// carries the full screen, 50 or 33 when it has been scaled down.
+        #[serde(rename = "scalePercent", skip_serializing_if = "Option::is_none")]
+        scale_percent: Option<u32>,
         #[serde(rename = "bitrateBps")]
         bitrate_bps: u32,
         fps: u16,

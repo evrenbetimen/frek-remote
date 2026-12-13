@@ -555,6 +555,9 @@ async fn stream_loop(
                 let stats = *link.stats.borrow();
                 ctx.ui.event(UiEvent::Stats {
                     role: SessionRole::Viewer,
+                    // The viewer reports what arrives; only the host knows what
+                    // it chose to scale.
+                    scale_percent: None,
                     bitrate_bps: (bytes_window as f64 * 8.0 / secs) as u32,
                     fps: (f64::from(frames_window) / secs).round() as u16,
                     rtt_ms: rtt.max(stats.rtt).as_millis() as u32,
