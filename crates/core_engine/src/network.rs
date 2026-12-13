@@ -79,6 +79,13 @@ const STREAM_OPEN_WAIT: Duration = Duration::from_secs(3);
 /// How long the host waits for the viewer's audio stream before running without
 /// it. A peer that predates audio never opens one, and that is not an error.
 const AUDIO_STREAM_WAIT: Duration = Duration::from_secs(10);
+/// First byte the viewer writes on the audio stream. The control stream starts
+/// with a zero length marker, so the two are distinguishable without relying on
+/// the order the peer happened to open them in.
+const AUDIO_STREAM_TAG: u8 = 0xA0;
+/// Delay before the viewer opens the audio stream, so it can never race the
+/// control stream or key confirmation.
+const AUDIO_OPEN_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, thiserror::Error)]
 pub enum NetworkError {
@@ -513,19 +520,23 @@ impl QuicHost {
                     let conn = pending.await.ok()?;
                     // Only the viewer opens a control stream; anything else is a
                     // candidate that lost the peer's own race.
-                    let control = timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await.ok()?.ok()?;
-                    Some((conn, control, endpoint))
+                    let (control, audio_from_viewer) = accept_viewer_streams(&conn).await?;
+                    Some((conn, control, audio_from_viewer, endpoint))
                 });
             }
         })
         .await
         .map_err(|_| NetworkError::Unreachable)??;
-        let (conn, control, endpoint) = picked;
+        let (conn, control, audio_from_viewer, endpoint) = picked;
         info!(remote = %conn.remote_address(), "quic connection accepted");
         self.punch_cancel.cancel();
         // The viewer opens the audio stream when it wants audio; the pump
         // accepts it in the background so the connect path never waits on it.
-        Ok(spawn_pump(conn, control, AudioLink::Accept, endpoint))
+        let audio = match audio_from_viewer {
+            Some(streams) => AudioLink::Ready(streams),
+            None => AudioLink::Accept,
+        };
+        Ok(spawn_pump(conn, control, audio, endpoint))
     }
 }
 
@@ -680,25 +691,53 @@ pub async fn connect_viewer(
     send.write_all(&0u32.to_le_bytes()).await.map_err(|e| NetworkError::QuicConfig(e.to_string()))?;
     // Audio is a stream this side opens, so a host that predates audio simply
     // ignores it and the session continues without sound.
-    let audio = match conn.open_bi().await {
-        Ok((mut send, recv)) => {
-            let _ = send.write_all(&0u32.to_le_bytes()).await;
-            AudioLink::Ready((send, recv))
-        }
-        Err(e) => {
-            debug!(error = %e, "could not open the audio stream");
-            AudioLink::Absent
-        }
-    };
-    Ok(spawn_pump(conn, (send, recv), audio, endpoint))
+    // Audio is opened from the pump once the session is up, never on the
+    // connect path: a second stream here races the control stream.
+    Ok(spawn_pump(conn, (send, recv), AudioLink::Open, endpoint))
 }
 
 /// How this side gets the audio stream: opened locally by the viewer, or
 /// accepted from the viewer by the host once it arrives.
 enum AudioLink {
     Ready((SendStream, RecvStream)),
+    /// The viewer opens the stream itself, once the session is established.
+    Open,
+    /// The host accepts the stream the viewer opened.
     Accept,
-    Absent,
+}
+
+/// Accepts the viewer's streams in whichever order they arrive: the control
+/// stream starts with a zero marker, the audio stream with [`AUDIO_STREAM_TAG`].
+async fn accept_viewer_streams(
+    conn: &Connection,
+) -> Option<((SendStream, RecvStream), Option<(SendStream, RecvStream)>)> {
+    let mut audio = None;
+    for _ in 0..2 {
+        let (send, mut recv) = match timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await {
+            Ok(Ok(streams)) => streams,
+            _ => return None,
+        };
+        let mut tag = [0u8; 1];
+        if recv.read_exact(&mut tag).await.is_err() {
+            return None;
+        }
+        if tag[0] == AUDIO_STREAM_TAG {
+            // Tag, then the full four-byte open marker.
+            let mut marker = [0u8; 4];
+            if recv.read_exact(&mut marker).await.is_err() {
+                return None;
+            }
+            audio = Some((send, recv));
+            continue;
+        }
+        // The control stream's first byte is already part of its zero marker.
+        let mut rest = [0u8; 3];
+        if recv.read_exact(&mut rest).await.is_err() {
+            return None;
+        }
+        return Some(((send, recv), audio));
+    }
+    None
 }
 
 /// Carries audio records once the stream exists. On the host the stream comes
@@ -712,7 +751,21 @@ async fn run_audio_io(
 ) {
     let (mut send, mut recv) = match link {
         AudioLink::Ready(streams) => streams,
-        AudioLink::Absent => return,
+        AudioLink::Open => {
+            // Let the control stream and key confirmation finish first.
+            sleep(AUDIO_OPEN_DELAY).await;
+            match conn.open_bi().await {
+                Ok((mut send, recv)) => {
+                    let _ = send.write_all(&[AUDIO_STREAM_TAG]).await;
+                    let _ = send.write_all(&0u32.to_le_bytes()).await;
+                    (send, recv)
+                }
+                Err(e) => {
+                    debug!(error = %e, "could not open the audio stream");
+                    return;
+                }
+            }
+        }
         AudioLink::Accept => match timeout(AUDIO_STREAM_WAIT, conn.accept_bi()).await {
             Ok(Ok(streams)) => streams,
             _ => return,

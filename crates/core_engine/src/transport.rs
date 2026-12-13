@@ -214,7 +214,7 @@ impl SecureLink {
                     }
                     // Host video may overtake its Confirm on independent QUIC
                     // streams; it authenticated, but is dropped until confirmed.
-                    WireMessage::VideoFrame(_) if role == Role::Viewer => continue,
+                    WireMessage::VideoFrame(_) | WireMessage::AudioFrame(_) if role == Role::Viewer => continue,
                     _ => return Err(LinkError::Unconfirmed),
                 }
             }

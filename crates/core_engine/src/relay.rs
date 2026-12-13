@@ -89,8 +89,10 @@ where
                     if sink.send(frame(Channel::Video, rec)).await.is_err() { return }
                 }
                 rec = audio_rx.recv() => {
-                    let Some(rec) = rec else { return };
-                    if sink.send(frame(Channel::Audio, rec)).await.is_err() { return }
+                    // Audio stays off the relay: the tunnel carries no
+                    // per-stream capability, and an older peer closes the whole
+                    // pump on an unknown tag. Dropping it keeps video alive.
+                    let Some(_rec) = rec else { return };
                 }
                 _ = tick.tick() => {
                     let snapshot = TransportStats { video_backlog: video_rx.len(), ..TransportStats::default() };

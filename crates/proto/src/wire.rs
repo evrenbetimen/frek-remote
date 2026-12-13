@@ -43,7 +43,6 @@ pub enum WireMessage {
         fps: u16,
     },
     VideoFrame(VideoFrame),
-    AudioFrame(AudioFrame),
     Input(InputEvent),
     KeyframeRequest,
     /// Viewer feedback used by the host's rate controller in addition to
@@ -68,6 +67,9 @@ pub enum WireMessage {
     Bye {
         reason: String,
     },
+    /// Audio rides its own QUIC stream. Appended last so no existing variant
+    /// tag moves: postcard encodes variants by position.
+    AudioFrame(AudioFrame),
 }
 
 impl WireMessage {
@@ -87,4 +89,31 @@ pub enum Channel {
     Control = 1,
     Video = 2,
     Audio = 3,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(msg: &WireMessage) -> u8 {
+        crate::encode_binary(msg).unwrap()[0]
+    }
+
+    /// Postcard encodes enum variants by position, so a variant may only ever be
+    /// appended. Pinning the tags stops a well-meaning insert from silently
+    /// renumbering every message after it.
+    #[test]
+    fn variant_tags_are_append_only() {
+        assert_eq!(tag(&WireMessage::Confirm { tag: Bytes(vec![0]) }), 0);
+        assert_eq!(tag(&WireMessage::StreamConfig { codec: VideoCodec::H264, width: 1, height: 1, fps: 1 }), 1);
+        assert_eq!(
+            tag(&WireMessage::VideoFrame(VideoFrame { seq: 0, pts_us: 0, keyframe: false, data: Bytes(vec![]) })),
+            2
+        );
+        assert_eq!(tag(&WireMessage::Input(InputEvent::MouseMove { x: 0.0, y: 0.0 })), 3);
+        assert_eq!(tag(&WireMessage::KeyframeRequest), 4);
+        assert_eq!(tag(&WireMessage::Bye { reason: String::new() }), 9);
+        // New messages go after every existing one.
+        assert_eq!(tag(&WireMessage::AudioFrame(AudioFrame { seq: 0, pts_us: 0, data: Bytes(vec![]) })), 10);
+    }
 }
