@@ -27,6 +27,12 @@ pub struct StreamParams {
     pub force_keyframe: AtomicBool,
     pub stop: AtomicBool,
     pub source_drops: AtomicU64,
+    /// Downscale factor applied before encoding; 1 is native resolution.
+    pub scale: AtomicU32,
+    /// Native capture size, published by the pipeline so the session can weigh a
+    /// budget against the pixels it would have to fill.
+    pub native_width: AtomicU32,
+    pub native_height: AtomicU32,
 }
 
 impl StreamParams {
@@ -37,6 +43,9 @@ impl StreamParams {
             force_keyframe: AtomicBool::new(true),
             stop: AtomicBool::new(false),
             source_drops: AtomicU64::new(0),
+            scale: AtomicU32::new(1),
+            native_width: AtomicU32::new(0),
+            native_height: AtomicU32::new(0),
         })
     }
 
@@ -74,6 +83,45 @@ pub fn spawn(
     Ok((handle, audio_rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()))
 }
 
+/// Box-filter downscale by an integer factor into `dst`. Averaging rather than
+/// dropping pixels keeps anti-aliased text legible at half size, which is the
+/// whole point of scaling instead of just sending fewer bytes.
+fn downscale(src: &Frame, factor: u32, dst: &mut Frame) -> bool {
+    let (w, h) = crate::quality::scaled_dims(src.width, src.height, factor);
+    let f = factor as usize;
+    let src_stride = src.stride();
+    if src.data.len() < src_stride * src.height as usize || f < 2 {
+        return false;
+    }
+    let out_stride = w as usize * 4;
+    dst.width = w;
+    dst.height = h;
+    dst.data.resize(out_stride * h as usize, 0);
+    dst.captured_at = src.captured_at;
+    let samples = (f * f) as u32;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let mut acc = [0u32; 4];
+            for dy in 0..f {
+                let row = (y * f + dy) * src_stride;
+                for dx in 0..f {
+                    let off = row + (x * f + dx) * 4;
+                    let px = &src.data[off..off + 4];
+                    acc[0] += u32::from(px[0]);
+                    acc[1] += u32::from(px[1]);
+                    acc[2] += u32::from(px[2]);
+                    acc[3] += u32::from(px[3]);
+                }
+            }
+            let d = y * out_stride + x * 4;
+            for (c, sum) in acc.iter().enumerate() {
+                dst.data[d + c] = (sum / samples) as u8;
+            }
+        }
+    }
+    true
+}
+
 fn pipeline(
     backend: CaptureBackend,
     codec: VideoCodec,
@@ -89,6 +137,7 @@ fn pipeline(
         encoder::create(codec, params.bitrate_bps.load(Ordering::Relaxed), params.fps.load(Ordering::Relaxed))
             .map_err(|e| e.to_string())?;
     let mut frame = Frame::new();
+    let mut scaled = Frame::new();
     let mut tracker = DeltaTracker::new();
     let started = Instant::now();
     let mut last_sent: Option<Instant> = None;
@@ -123,15 +172,27 @@ fn pipeline(
             Err(e) => return Err(e.to_string()),
         };
 
+        params.native_width.store(frame.width, Ordering::Relaxed);
+        params.native_height.store(frame.height, Ordering::Relaxed);
+
+        // Downscale before anything looks at the pixels: the delta tracker, the
+        // encoder and the size the viewer is told to expect all follow this.
+        let factor = params.scale.load(Ordering::Relaxed).max(1);
+        let view: &Frame = if factor > 1 && downscale(&frame, factor, &mut scaled) { &scaled } else { &frame };
+
         let force = params.force_keyframe.load(Ordering::Relaxed);
         match status {
             CaptureStatus::Unchanged if !(force && have_frame) => continue,
             CaptureStatus::Unchanged => {}
             CaptureStatus::Updated { dirty } => {
                 have_frame = true;
-                let delta = tracker.update(&frame, dirty.as_deref());
+                let delta = tracker.update(view, dirty.as_deref());
                 if delta.resized {
-                    let cfg = StreamOutput::Config { codec: encoder.codec(), width: frame.width, height: frame.height };
+                    // A new size is a new stream for the decoder: restart the
+                    // encoder too, since its session is bound to the old one.
+                    encoder = encoder::create(codec, params.bitrate_bps.load(Ordering::Relaxed), fps)
+                        .map_err(|e| e.to_string())?;
+                    let cfg = StreamOutput::Config { codec: encoder.codec(), width: view.width, height: view.height };
                     if out.blocking_send(cfg).is_err() {
                         return Ok(());
                     }
@@ -145,7 +206,7 @@ fn pipeline(
         let force = params.force_keyframe.swap(false, Ordering::Relaxed);
         encoder.set_rate(params.bitrate_bps.load(Ordering::Relaxed), fps);
         let pts = started.elapsed();
-        let encoded = match encoder.encode(&frame, pts, force) {
+        let encoded = match encoder.encode(view, pts, force) {
             Ok(Some(e)) => e,
             Ok(None) => {
                 if force {
