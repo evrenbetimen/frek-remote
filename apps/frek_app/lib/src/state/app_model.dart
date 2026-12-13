@@ -13,6 +13,7 @@ import 'package:flutter/foundation.dart';
 import '../agent/frames.dart';
 import '../agent/protocol.dart';
 import '../agent/transport.dart';
+import '../agent/video_decoder.dart';
 import 'settings.dart';
 
 enum HostPhase { off, opening, live }
@@ -150,10 +151,12 @@ class AppModel extends ChangeNotifier {
     required PeerHistory peers,
     String? signalingUrlOverride,
     List<String> extraAgentArgs = const <String>[],
+    VideoDecoderFactory? decoderFactory,
     DateTime Function()? clock,
   }) : _transportFactory = transportFactory,
        _signalingUrlOverride = signalingUrlOverride,
        _extraAgentArgs = extraAgentArgs,
+       _decoderFactory = decoderFactory,
        _settings = settings,
        _peers = peers,
        _clock = clock ?? DateTime.now;
@@ -164,6 +167,7 @@ class AppModel extends ChangeNotifier {
   final DateTime Function() _clock;
   final String? _signalingUrlOverride;
   final List<String> _extraAgentArgs;
+  final VideoDecoderFactory? _decoderFactory;
 
   AgentTransport? _transport;
   final List<StreamSubscription<Object?>> _subscriptions = <StreamSubscription<Object?>>[];
@@ -180,7 +184,9 @@ class AppModel extends ChangeNotifier {
   bool _permissionsKnown = false;
   HostPhase _hostPhase = HostPhase.off;
   HostInfo? _host;
-  SessionInfo? _session;
+  SessionInfo? _viewerSession;
+  SessionInfo? _hostSession;
+  bool? _remoteControlAllowed;
   LinkStats _linkStats = LinkStats.empty;
   StreamStats _stream = StreamStats.empty;
   List<RecentPeer> _recentPeers = const <RecentPeer>[];
@@ -191,6 +197,16 @@ class AppModel extends ChangeNotifier {
   Timer? _reportTimer;
   int _framesDropped = 0;
   int _unreportedDrops = 0;
+  VideoDecoder? _decoder;
+  int? _videoTextureId;
+  int _decodedFrames = 0;
+  int _decoderWidth = 0;
+  int _decoderHeight = 0;
+  int _inFlight = 0;
+  final List<VideoFrame> _pendingFrames = <VideoFrame>[];
+  int _decoderGeneration = 0;
+  DateTime? _lastKeyframeRequest;
+  int _keyframeRequests = 0;
   bool _sawKeyframe = false;
   bool _disposed = false;
 
@@ -208,9 +224,22 @@ class AppModel extends ChangeNotifier {
   HostPhase get hostPhase => _hostPhase;
   HostInfo? get host => _host;
   bool get allowControl => _allowControl;
-  SessionInfo? get session => _session;
-  SessionInfo? get hostSession => _session?.role == SessionRole.host ? _session : null;
-  SessionInfo? get viewerSession => _session?.role == SessionRole.viewer ? _session : null;
+  /// The session the stage should narrate: an active viewer session wins
+  /// because that is the one carrying video, but an ended one must not hide an
+  /// active sharing session.
+  SessionInfo? get session {
+    final viewer = _viewerSession;
+    final host = _hostSession;
+    if (viewer != null && viewer.state != SessionState.ended) return viewer;
+    if (host != null && host.state != SessionState.ended) return host;
+    return viewer ?? host;
+  }
+  SessionInfo? get hostSession => _hostSession;
+  SessionInfo? get viewerSession => _viewerSession;
+
+  /// Whether the *remote* host lets this machine control it. This is separate
+  /// from [allowControl], which is the policy for this machine's own host.
+  bool? get remoteControlAllowed => _remoteControlAllowed;
   LinkStats get linkStats => _linkStats;
   StreamStats get stream => _stream;
   List<RecentPeer> get recentPeers => _recentPeers;
@@ -219,6 +248,20 @@ class AppModel extends ChangeNotifier {
   String? get serverError => _serverError;
   bool get hosting => _hostPhase == HostPhase.live;
   int get framesDropped => _framesDropped;
+
+  /// Keyframes this shell has asked the agent for (decode errors and the button).
+  int get keyframeRequests => _keyframeRequests;
+
+  /// Texture id of the painted remote image, or `null` while no decoder is up.
+  int? get videoTextureId => _videoTextureId;
+
+  /// Frames the platform decoder actually produced.
+  int get decodedFrames => _decodedFrames;
+
+  /// Decoded dimensions (fall back to the negotiated ones while waiting).
+  int get decodedWidth => _decoderWidth == 0 ? _stream.width : _decoderWidth;
+
+  int get decodedHeight => _decoderHeight == 0 ? _stream.height : _decoderHeight;
 
   Future<void> initialize() async {
     _signalingUrl = _signalingUrlOverride ?? await _settings.loadSignalingUrl();
@@ -302,7 +345,7 @@ class AppModel extends ChangeNotifier {
     if (normalizePassword(password).isEmpty) {
       return 'Şifre boş olamaz.';
     }
-    _session = SessionInfo(
+    _viewerSession = SessionInfo(
       role: SessionRole.viewer,
       state: SessionState.connecting,
       peer: cleanId,
@@ -346,6 +389,7 @@ class AppModel extends ChangeNotifier {
   }
 
   void requestKeyframe() {
+    _keyframeRequests++;
     _send(UiCommand.viewerRequestKeyframe());
     _note('Anahtar kare istendi', ActivityKind.info);
   }
@@ -394,10 +438,16 @@ class AppModel extends ChangeNotifier {
 
   void _onTransportState(AgentTransportState state) {
     _agentState = state;
-    if (state == AgentTransportState.restarting) {
-      _note('Ajan yeniden başlatılıyor…', ActivityKind.warn);
-    } else if (state == AgentTransportState.failed) {
-      _note('Ajan çalışmıyor', ActivityKind.error);
+    if (state == AgentTransportState.restarting || state == AgentTransportState.failed) {
+      // The replacement process starts with no host and no session and emits no
+      // `ended` events for the old ones, so drop that state here.
+      _resetSessionState();
+      _note(
+        state == AgentTransportState.restarting
+            ? 'Ajan yeniden başlatılıyor; oturumlar kapatıldı'
+            : 'Ajan çalışmıyor; oturumlar kapatıldı',
+        state == AgentTransportState.restarting ? ActivityKind.warn : ActivityKind.error,
+      );
     }
     notifyListeners();
   }
@@ -433,6 +483,7 @@ class AppModel extends ChangeNotifier {
       case HostStoppedEvent():
         _hostPhase = HostPhase.off;
         _host = null;
+        _hostSession = null;
         _stream = StreamStats.empty;
         _note('Erişim kapatıldı', ActivityKind.info);
       case SessionEvent(:final role, :final state, :final peer, :final transport, :final reason):
@@ -440,10 +491,11 @@ class AppModel extends ChangeNotifier {
       case VideoConfigEvent(:final codec, :final width, :final height, :final fps):
         _stream = _stream.copyWith(codec: codec, width: width, height: height, fps: fps);
         _note('Video: $codec · ${width}x$height · $fps fps', ActivityKind.info);
+        _startDecoder(codec: codec, width: width, height: height);
       case ControlEvent(:final allowed):
-        _allowControl = allowed;
-        final host = _host;
-        if (host != null) host.allowControl = allowed;
+        // The agent emits `control` for the viewer's session (the remote host's
+        // grant), never for this machine's own hosting policy.
+        _remoteControlAllowed = allowed;
       case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport):
         _linkStats = LinkStats(
           bitrateBps: bitrateBps,
@@ -465,7 +517,7 @@ class AppModel extends ChangeNotifier {
         if (_errors.length > 20) _errors.removeLast();
         _note('Hata [$code] $message', ActivityKind.error);
         if (code == 'invalid_device_id' || code == 'invalid_password') {
-          _session = _session?.copyWith(state: SessionState.ended, reason: message);
+          _viewerSession = _viewerSession?.copyWith(state: SessionState.ended, reason: message);
         }
     }
     notifyListeners();
@@ -478,8 +530,8 @@ class AppModel extends ChangeNotifier {
     LinkKind? transport,
     String? reason,
   }) {
-    final previous = _session;
-    _session = SessionInfo(
+    final previous = role == SessionRole.viewer ? _viewerSession : _hostSession;
+    final next = SessionInfo(
       role: role,
       state: state,
       peer: peer ?? previous?.peer,
@@ -487,21 +539,25 @@ class AppModel extends ChangeNotifier {
       reason: reason,
       since: state == SessionState.connecting ? _clock() : previous?.since,
     );
+    if (role == SessionRole.viewer) {
+      _viewerSession = next;
+    } else {
+      _hostSession = next;
+    }
     switch (state) {
       case SessionState.connecting:
         _note('${_roleLabel(role)} oturumu kuruluyor…', ActivityKind.info);
       case SessionState.connected:
-        final remote = _session?.peer;
         _note(
-          '${_roleLabel(role)} oturumu kuruldu${remote != null ? ' · ${formatDeviceId(remote)}' : ''}'
-          '${_session?.transport != null ? ' · ${linkKindLabel(_session?.transport)}' : ''}',
+          '${_roleLabel(role)} oturumu kuruldu${next.peer != null ? ' · ${formatDeviceId(next.peer)}' : ''}'
+          '${next.transport != null ? ' · ${linkKindLabel(next.transport)}' : ''}',
           ActivityKind.good,
         );
-        if (role == SessionRole.viewer && remote != null) {
+        if (role == SessionRole.viewer && next.peer != null) {
           unawaited(
             _peers.record(_recentPeers, RecentPeer(
-              deviceId: remote,
-              label: 'Cihaz ${formatDeviceId(remote)}',
+              deviceId: next.peer!,
+              label: 'Cihaz ${formatDeviceId(next.peer)}',
               lastConnected: _clock(),
             )).then((peers) {
               _recentPeers = peers;
@@ -516,15 +572,20 @@ class AppModel extends ChangeNotifier {
           '${_roleLabel(role)} oturumu bitti${reason != null ? ' · $reason' : ''}',
           ActivityKind.warn,
         );
-        _linkStats = LinkStats.empty;
-        _stream = StreamStats.empty;
-        _sawKeyframe = false;
+        // Link and stream counters belong to the viewer session.
+        if (role == SessionRole.viewer) {
+          _linkStats = LinkStats.empty;
+          _stream = StreamStats.empty;
+          _sawKeyframe = false;
+          _remoteControlAllowed = null;
+          unawaited(_stopDecoder());
+        }
     }
   }
 
   void _onVideo(VideoFrame frame) {
-    // Nothing decodes these access units yet, so the shell's job is to keep
-    // the pipe drained and report honest numbers back to the agent.
+    // Counters come from the wire; decoded pictures come from the decoder, so a
+    // missing decoder never inflates the stream numbers.
     if (!_sawKeyframe) {
       if (!frame.keyframe) {
         _framesDropped++;
@@ -543,6 +604,131 @@ class AppModel extends ChangeNotifier {
     );
     if (_stream.frames % 15 == 0) notifyListeners();
     _reportTimer ??= Timer.periodic(const Duration(seconds: 1), (_) => _report());
+    _submitToDecoder(frame);
+  }
+
+  /// Builds the platform decoder for the negotiated stream. Without a factory
+  /// (tests) or without a platform decoder, frames are only counted.
+  Future<void> _startDecoder({required String codec, required int width, required int height}) async {
+    await _stopDecoder();
+    final factory = _decoderFactory;
+    if (factory == null || _disposed) return;
+    final generation = _decoderGeneration;
+    try {
+      final decoder = await factory(codec: codec, width: width, height: height);
+      // The session may have ended (or a newer configuration may have arrived)
+      // while the platform surface was being created: never install a decoder
+      // for a session that is gone.
+      if (generation != _decoderGeneration || _disposed) {
+        await decoder?.dispose();
+        return;
+      }
+      if (decoder == null) {
+        _note('Bu platformda video çözücü yok; kareler yalnızca sayılıyor', ActivityKind.warn);
+        notifyListeners();
+        return;
+      }
+      _decoder = decoder;
+      _videoTextureId = decoder.textureId;
+      _decodedFrames = 0;
+      _subscriptions.add(
+        decoder.frames.listen((report) {
+          _decodedFrames = report.frames;
+          if (report.width > 0) _decoderWidth = report.width;
+          if (report.height > 0) _decoderHeight = report.height;
+          notifyListeners();
+        }),
+      );
+      _subscriptions.add(
+        decoder.errors.listen((message) {
+          _note('Çözme hatası: $message · anahtar kare isteniyor', ActivityKind.warn);
+          _requestKeyframeThrottled();
+        }),
+      );
+      _note(
+        _videoTextureId != null
+            ? 'Video çözücü hazır (VideoToolbox) · doku $_videoTextureId'
+            : 'Video çözücü hazır (kare sayacı)',
+        ActivityKind.good,
+      );
+      // Replay what arrived while the surface was being created — the keyframe
+      // and the deltas that reference it — so the first picture does not wait
+      // for the next periodic keyframe and no delta is lost in between.
+      final pending = List<VideoFrame>.of(_pendingFrames);
+      _pendingFrames.clear();
+      for (final frame in pending) {
+        _submitToDecoder(frame);
+      }
+    } on Object catch (error) {
+      _note('Video çözücü başlatılamadı: $error', ActivityKind.error);
+    } finally {
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  Future<void> _stopDecoder() async {
+    final decoder = _decoder;
+    _decoder = null;
+    _decoderGeneration++;
+    _pendingFrames.clear();
+    _videoTextureId = null;
+    _decodedFrames = 0;
+    _inFlight = 0;
+    if (decoder != null) await decoder.dispose();
+  }
+
+  void _submitToDecoder(VideoFrame frame) {
+    final decoder = _decoder;
+    if (decoder == null) {
+      // Creation is in flight: keep the keyframe plus the deltas that follow
+      // it, so the decoder can start mid-GOP. A new keyframe restarts the queue.
+      if (frame.keyframe) {
+        _pendingFrames.clear();
+      } else if (_pendingFrames.isEmpty) {
+        _framesDropped++;
+        _unreportedDrops++;
+        return;
+      }
+      if (_pendingFrames.length >= 16) {
+        _pendingFrames.removeAt(1);
+        _framesDropped++;
+        _unreportedDrops++;
+      }
+      _pendingFrames.add(frame);
+      return;
+    }
+    // Pull-style window: never let the decoder build a backlog.
+    if (_inFlight >= 2) {
+      _framesDropped++;
+      _unreportedDrops++;
+      return;
+    }
+    _inFlight++;
+    unawaited(
+      decoder
+          .push(frame)
+          .catchError((Object error) {
+            _note('Kare çözülemedi: $error', ActivityKind.warn);
+            _requestKeyframeThrottled();
+          })
+          .whenComplete(() {
+            _inFlight = _inFlight > 0 ? _inFlight - 1 : 0;
+          }),
+    );
+  }
+
+  void _requestKeyframeThrottled() {
+    final now = _clock();
+    final last = _lastKeyframeRequest;
+    if (last != null && now.difference(last) < const Duration(milliseconds: 250)) return;
+    _lastKeyframeRequest = now;
+    _keyframeRequests++;
+    _send(UiCommand.viewerRequestKeyframe());
+  }
+
+  /// Test hook: corrupt the next access unit to exercise decode recovery.
+  Future<void> debugCorruptNextFrame() async {
+    await _decoder?.corruptNextFrame();
   }
 
   void _report() {
@@ -551,7 +737,9 @@ class AppModel extends ChangeNotifier {
   }
 
   void _resetSessionState() {
-    _session = null;
+    _viewerSession = null;
+    _hostSession = null;
+    _remoteControlAllowed = null;
     _host = null;
     _hostPhase = HostPhase.off;
     _signalingConnected = false;
@@ -561,6 +749,7 @@ class AppModel extends ChangeNotifier {
     _linkStats = LinkStats.empty;
     _stream = StreamStats.empty;
     _sawKeyframe = false;
+    unawaited(_stopDecoder());
   }
 
   void _note(String text, ActivityKind kind, {bool quiet = false}) {
@@ -581,6 +770,7 @@ class AppModel extends ChangeNotifier {
       unawaited(sub.cancel());
     }
     unawaited(_transport?.close());
+    unawaited(_stopDecoder());
     super.dispose();
   }
 }
