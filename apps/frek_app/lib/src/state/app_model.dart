@@ -118,13 +118,23 @@ class StreamStats {
 }
 
 class LinkStats {
-  const LinkStats({this.bitrateBps = 0, this.fps = 0, this.rttMs = 0, this.loss = 0, this.transport});
+  const LinkStats({
+    this.bitrateBps = 0,
+    this.fps = 0,
+    this.rttMs = 0,
+    this.loss = 0,
+    this.transport,
+    this.scalePercent,
+  });
 
   final int bitrateBps;
   final int fps;
   final int rttMs;
   final double loss;
   final LinkKind? transport;
+
+  /// Adaptive-resolution scale the host reports, or null when it says nothing.
+  final int? scalePercent;
 
   static const LinkStats empty = LinkStats();
 }
@@ -169,7 +179,57 @@ class DisplaySwitch {
   final DateTime at;
 }
 
+/// One file transfer, as the core reported it. Every number here came from a
+/// `file` event: [bytes] only moves on the core's own counts, and [fraction] is
+/// null (an indeterminate bar) when the core never reported a total.
+class FileTransfer {
+  FileTransfer({
+    required this.role,
+    required this.id,
+    required this.direction,
+    required this.name,
+    required this.total,
+  });
+
+  final SessionRole role;
+
+  /// Per session and per role; reused when cancelling.
+  final int id;
+  final FileDirection direction;
+  final String name;
+
+  int bytes = 0;
+  int total;
+  FileState state = FileState.transferring;
+
+  /// Where the file landed (receive) or was read (send), once the core says.
+  String? path;
+
+  /// The core's own words on a refusal or failure.
+  String? reason;
+
+  /// Bytes per second between two of the core's progress events. Zero when
+  /// nothing has moved recently, because a stale rate is a claim nobody made.
+  double speedBps = 0;
+
+  /// The anchor the speed is measured from: bytes seen at [sampleAt]. Progress
+  /// events arrive in bursts, so the rate is taken over at least
+  /// [_speedWindow] instead of between two adjacent events.
+  DateTime? sampleAt;
+  int sampleBytes = 0;
+
+  /// The cancel button was pressed and the core has not answered yet.
+  bool cancelRequested = false;
+
+  bool get finished => state != FileState.transferring;
+
+  double? get fraction => total > 0 ? (bytes / total).clamp(0.0, 1.0) : null;
+}
+
 class AppModel extends ChangeNotifier {
+  /// How many past transfers the panel keeps; older rows fall off the top.
+  static const int _maxTransfers = 12;
+
   AppModel({
     required AgentTransportFactory transportFactory,
     required SignalingSettings settings,
@@ -251,6 +311,7 @@ class AppModel extends ChangeNotifier {
   ClipboardTransfer? _lastClipboard;
   int _clipboardTransfers = 0;
   DateTime? _streamSwitchAt;
+  final List<FileTransfer> _transfers = <FileTransfer>[];
 
   AgentTransportState get agentState => _agentState;
   bool get agentReady => _agentState == AgentTransportState.running;
@@ -366,6 +427,49 @@ class AppModel extends ChangeNotifier {
   ClipboardTransfer? get lastClipboard => _lastClipboard;
 
   int get clipboardTransfers => _clipboardTransfers;
+
+  /// Adaptive-resolution scale the host reports for what it is sending, or
+  /// null when the agent has not said. Only shown when it is not 100.
+  int? get scalePercent => _linkStats.scalePercent;
+
+  /// Transfers this session, oldest first. Terminal rows stay so a refusal is
+  /// still readable after it happened.
+  List<FileTransfer> get transfers => List<FileTransfer>.unmodifiable(_transfers);
+
+  /// The transfer that moved last, for the one-line readouts.
+  FileTransfer? get lastTransfer => _transfers.isEmpty ? null : _transfers.last;
+
+  int get activeTransfers => _transfers.where((t) => !t.finished).length;
+
+  /// Default destination the core writes received files to (`--recv-dir`
+  /// overrides it; the shell never passes one).
+  static const String receiveDirLabel = '~/Downloads/Frek Remote';
+
+  /// The session a file would move over: the viewer session when it is up,
+  /// otherwise this machine's own host session. Null when there is none.
+  SessionInfo? get fileSession {
+    final viewer = _viewerSession;
+    if (viewer != null && viewer.state == SessionState.connected) return viewer;
+    final host = _hostSession;
+    if (host != null && host.state == SessionState.connected) return host;
+    return null;
+  }
+
+  LinkKind? get fileTransport => _linkStats.transport ?? fileSession?.transport;
+
+  /// Why a file cannot be offered right now, or null when it can. The relay
+  /// case is named up front: a transfer offered over it is refused, and the
+  /// user should not have to learn that from a failed row.
+  String? get fileBlockedReason {
+    if (_disposed) return 'Uygulama kapandı';
+    if (fileSession == null) return 'Dosya göndermek için bağlı bir oturum gerekiyor.';
+    if (fileTransport == LinkKind.relay) {
+      return 'Dosya aktarımı doğrudan bağlantı gerektirir; bu oturum aktarma sunucusundan geçiyor.';
+    }
+    return null;
+  }
+
+  bool get canSendFile => fileBlockedReason == null;
 
   /// True between a mid-session stream reconfiguration (a display switch on the
   /// host side) and the first frame of the new stream. The stage keeps painting
@@ -576,6 +680,43 @@ class AppModel extends ChangeNotifier {
     _note('Anahtar kare istendi', ActivityKind.info);
   }
 
+  /// Offers [path] to the peer over the active session. Returns null when the
+  /// offer was sent, or the reason it was not. The row appears when the core
+  /// reports the transfer, so nothing is painted before it exists.
+  String? sendFile(String path) {
+    final blocked = fileBlockedReason;
+    if (blocked != null) {
+      _note(blocked, ActivityKind.warn);
+      notifyListeners();
+      return blocked;
+    }
+    if (path.trim().isEmpty) return 'Dosya yolu boş.';
+    final role = fileSession!.role;
+    _send(
+      role == SessionRole.viewer
+          ? UiCommand.viewerSendFile(path)
+          : UiCommand.hostSendFile(path),
+    );
+    _note('Dosya gönderme isteği gönderildi: $path', ActivityKind.info);
+    notifyListeners();
+    return null;
+  }
+
+  /// Asks the core to abandon `id`. The row keeps its current progress and only
+  /// says "cancelled" when the core's own event says so.
+  void cancelTransfer(SessionRole role, int id) {
+    for (final transfer in _transfers) {
+      if (transfer.role == role && transfer.id == id) {
+        if (transfer.finished || transfer.cancelRequested) return;
+        transfer.cancelRequested = true;
+        break;
+      }
+    }
+    _send(UiCommand.fileCancel(role: role, id: id));
+    _note('Aktarım iptali istendi · #$id', ActivityKind.warn);
+    notifyListeners();
+  }
+
   /// Validates and persists [raw]; restarting the agent is what applies it,
   /// so the caller's sessions end with the agent.
   Future<String?> setSignalingUrl(String raw) async {
@@ -738,14 +879,17 @@ class AppModel extends ChangeNotifier {
         } else if (_hostSession != null) {
           _note('Uzak giriş uygulanabiliyor', ActivityKind.good);
         }
-      case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport):
+      case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport, :final scalePercent):
         _linkStats = LinkStats(
           bitrateBps: bitrateBps,
           fps: fps,
           rttMs: rttMs,
           loss: loss,
           transport: transport ?? _linkStats.transport,
+          scalePercent: scalePercent,
         );
+      case FileEvent():
+        _onFile(event);
       case PermissionsEvent(:final screen, :final input):
         _screenPermission = screen;
         _inputPermission = input;
@@ -799,6 +943,12 @@ class AppModel extends ChangeNotifier {
     } else {
       _hostSession = next;
     }
+    // Ids belong to one link and one role: a new connection starts with an
+    // empty transfer list instead of letting old rows answer for it.
+    if (state == SessionState.connecting ||
+        (state == SessionState.connected && previous?.state != SessionState.connected)) {
+      _transfers.clear();
+    }
     switch (state) {
       case SessionState.connecting:
         _note('${_roleLabel(role)} oturumu kuruluyor…', ActivityKind.info);
@@ -837,6 +987,121 @@ class AppModel extends ChangeNotifier {
           unawaited(_stopDecoder());
         }
     }
+  }
+
+  /// Folds one `file` event into the transfer list. The core's counts are the
+  /// only progress this method accepts: a terminal event that carries no count
+  /// keeps the last reported one instead of rewinding the bar, and the speed is
+  /// a ratio between two of those counts, dropped to zero when bytes stop
+  /// moving so a stalled transfer never shows a rate.
+  void _onFile(FileEvent event) {
+    final now = _clock();
+    FileTransfer? transfer;
+    for (final candidate in _transfers) {
+      if (candidate.role == event.role && candidate.id == event.id) {
+        transfer = candidate;
+        break;
+      }
+    }
+    final created = transfer == null;
+    if (created) {
+      transfer = FileTransfer(
+        role: event.role,
+        id: event.id,
+        direction: event.direction,
+        name: event.name,
+        total: event.total,
+      );
+      _transfers.add(transfer);
+      if (_transfers.length > _maxTransfers) {
+        _transfers.removeRange(0, _transfers.length - _maxTransfers);
+      }
+    }
+    final previous = transfer;
+    final previousBytes = previous.bytes;
+    if (event.total > 0) previous.total = event.total;
+    _sampleSpeed(previous, event, now);
+    // Progress from the core's progress events and from a completed send.
+    // A refusal or a failure may carry a zero (or a full) count that says
+    // nothing about how much really moved.
+    if (event.state == FileState.transferring || event.state == FileState.done) {
+      previous.bytes = event.bytes >= previousBytes || event.state == FileState.done
+          ? event.bytes
+          : previousBytes;
+    }
+    previous.state = event.state;
+    if (event.path != null) previous.path = event.path;
+    if (event.reason != null) previous.reason = event.reason;
+
+    if (created) {
+      _note(
+        '${event.direction == FileDirection.send ? 'Dosya gönderiliyor' : 'Dosya alınıyor'}: '
+        '${_transferLabel(previous)}',
+        ActivityKind.info,
+      );
+    }
+    if (event.state != FileState.transferring) {
+      _note(_transferVerdict(previous), switch (event.state) {
+        FileState.done => ActivityKind.good,
+        FileState.cancelled => ActivityKind.warn,
+        FileState.rejected || FileState.failed => ActivityKind.error,
+        FileState.transferring => ActivityKind.info,
+      });
+    }
+    notifyListeners();
+  }
+
+  /// How long a rate is measured over, and how long a transfer may sit still
+  /// before the panel stops showing a rate at all.
+  static const Duration _speedWindow = Duration(milliseconds: 200);
+  static const Duration _speedStale = Duration(seconds: 2);
+
+  /// Keeps [FileTransfer.speedBps] a measured value: the rate over the last
+  /// window of real byte counts, and zero once nothing has moved for [_speedStale].
+  void _sampleSpeed(FileTransfer transfer, FileEvent event, DateTime now) {
+    if (event.state != FileState.transferring) {
+      transfer.speedBps = 0;
+      return;
+    }
+    final anchor = transfer.sampleAt;
+    if (anchor == null || event.bytes <= transfer.sampleBytes) {
+      if (anchor == null) {
+        transfer.sampleAt = now;
+        transfer.sampleBytes = event.bytes;
+      } else if (now.difference(anchor) >= _speedStale) {
+        transfer.speedBps = 0;
+        transfer.sampleAt = now;
+        transfer.sampleBytes = event.bytes;
+      }
+      return;
+    }
+    final elapsedMs = now.difference(anchor).inMilliseconds;
+    if (elapsedMs < _speedWindow.inMilliseconds) return;
+    final instant = (event.bytes - transfer.sampleBytes) * 1000 / elapsedMs;
+    transfer.speedBps = transfer.speedBps == 0 ? instant : transfer.speedBps * 0.4 + instant * 0.6;
+    transfer.sampleAt = now;
+    transfer.sampleBytes = event.bytes;
+  }
+
+  String _transferLabel(FileTransfer transfer) =>
+      transfer.total > 0 ? '${transfer.name} (${formatBytes(transfer.total)})' : transfer.name;
+
+  /// The one-line verdict for a finished transfer, built from what the core
+  /// said: its state and, for a refusal or failure, its reason verbatim.
+  String _transferVerdict(FileTransfer transfer) {
+    final reason = transfer.reason;
+    final suffix = reason == null || reason.isEmpty || reason == cancelledReason
+        ? ''
+        : ' · $reason';
+    return switch (transfer.state) {
+      FileState.done => transfer.direction == FileDirection.send
+          ? 'Dosya gönderildi · alıcı kaydetti: ${transfer.name}'
+          : 'Dosya kaydedildi: ${transfer.path ?? transfer.name}',
+      FileState.cancelled => 'Aktarım iptal edildi: ${transfer.name}$suffix',
+      FileState.rejected => 'Aktarım reddedildi: ${transfer.name}$suffix',
+      FileState.failed => 'Aktarım başarısız: ${transfer.name}$suffix',
+      FileState.transferring => 'Aktarım sürüyor: ${transfer.name}',
+    };
   }
 
   void _onVideo(VideoFrame frame) {
@@ -1098,6 +1363,7 @@ class AppModel extends ChangeNotifier {
     _linkStats = LinkStats.empty;
     _stream = StreamStats.empty;
     _sawKeyframe = false;
+    _transfers.clear();
     unawaited(_stopDecoder());
   }
 
@@ -1148,4 +1414,21 @@ String formatDeviceId(String? id) {
 String formatBitrate(int bps) {
   if (bps >= 1000000) return '${(bps / 1000000).toStringAsFixed(1)} Mb/s';
   return '${(bps / 1000).round()} kb/s';
+}
+
+/// The core's generic cancellation reason; the row already says "cancelled".
+const String cancelledReason = 'iptal edildi';
+
+/// `12345` -> `12,1 KiB`. Binary units, one decimal above KiB.
+String formatBytes(int bytes) {
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KiB';
+  if (bytes < 1024 * 1024 * 1024) return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MiB';
+  return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GiB';
+}
+
+/// A measured rate, or `—` when nothing is moving: a zero is not a speed.
+String formatTransferSpeed(double bytesPerSecond) {
+  if (bytesPerSecond <= 0) return '—';
+  return '${formatBytes(bytesPerSecond.round())}/s';
 }

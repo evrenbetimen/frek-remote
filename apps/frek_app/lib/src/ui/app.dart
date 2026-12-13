@@ -68,6 +68,7 @@ class _FrekAppState extends State<FrekApp> {
   bool _faultInjected = false;
   bool _audioRequested = false;
   bool _displayRequested = false;
+  bool _fileOfferSent = false;
 
   /// Mirrors every state change into the log (so a scripted run is auditable)
   /// and applies the dev switches once the agent is on the signaling server.
@@ -102,6 +103,16 @@ class _FrekAppState extends State<FrekApp> {
       if (_model.displaySwitchFailed) 'displaySwitchFailed=true',
       if (_model.switchingStream) 'streamSwitch=waiting',
       'clip=${_model.lastClipboard == null ? '-' : '${_model.lastClipboard!.direction.name}:${_model.lastClipboard!.bytes}'}',
+      'xfer=${_model.activeTransfers}/${_model.transfers.length}',
+      if (_model.scalePercent case final scale?) 'scale=$scale',
+      if (_model.lastTransfer case final transfer?) ...[
+        'last=${transfer.direction.name}:${transfer.state.name}:${transfer.bytes}/${transfer.total}',
+        'xferBps=${transfer.speedBps.round()}',
+        if (transfer.cancelRequested) 'xferCancel=asked',
+        if (transfer.reason case final reason?) 'xferReason=$reason',
+        if (transfer.path case final path?) 'xferPath=$path',
+      ],
+      if (_model.fileBlockedReason case final blocked?) 'xferBlocked=$blocked',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
@@ -139,6 +150,19 @@ class _FrekAppState extends State<FrekApp> {
       _displayRequested = true;
       debugPrint('[selfcheck] selecting display $wantedDisplay');
       _model.selectDisplay(wantedDisplay);
+    }
+
+    // `--send-file <path>` calls exactly what the panel's button calls once the
+    // picker has resolved, so a transfer can be scripted without a mouse.
+    final wantedFile = widget.options.sendFile;
+    if (wantedFile != null && !_fileOfferSent) {
+      final session = _model.fileSession;
+      if (session != null && _model.canSendFile) {
+        _fileOfferSent = true;
+        debugPrint('[selfcheck] sending file: $wantedFile');
+        final problem = _model.sendFile(wantedFile);
+        if (problem != null) debugPrint('[selfcheck] send refused: $problem');
+      }
     }
 
     if (_scriptStarted || !_model.signalingConnected) return;

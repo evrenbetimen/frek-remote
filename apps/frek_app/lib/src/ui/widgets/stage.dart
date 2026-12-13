@@ -344,6 +344,14 @@ class SessionStrip extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               if (transport != null) Pill(label: linkKindLabel(transport)),
+              if (stats.scalePercent case final scale? when scale < 100) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message:
+                      'Uyarlanabilir çözünürlük: yakalama %$scale oranında gönderiliyor',
+                  child: Pill(label: 'ÖLÇEK · %$scale', color: FrekColors.warning),
+                ),
+              ],
               if (session?.role == SessionRole.viewer) ...[
                 const SizedBox(width: 6),
                 Tooltip(

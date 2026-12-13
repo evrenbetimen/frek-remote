@@ -2,9 +2,10 @@
 ///
 /// `--agent <path>` overrides the agent binary, `--signaling <url>` overrides
 /// (without persisting) the server, `--auto-host` / `--auto-connect <id>` drive
-/// the UI once signaling is up, and `--exit-after <seconds>` closes the app
-/// afterwards. They exist so the shell can be exercised without a mouse; the
-/// resulting session is a real one.
+/// the UI once signaling is up, `--send-file <path>` offers a file the way the
+/// panel's button does once a session is up, and `--exit-after <seconds>`
+/// closes the app afterwards. They exist so the shell can be exercised without
+/// a mouse; the resulting session and transfer are real ones.
 library;
 
 class LaunchOptions {
@@ -20,6 +21,7 @@ class LaunchOptions {
     this.decodeFaultAfter,
     this.audio = false,
     this.selectDisplay,
+    this.sendFile,
   });
 
   final String? agentPath;
@@ -45,6 +47,10 @@ class LaunchOptions {
   /// exactly as the picker does, so the switch state can be scripted.
   final int? selectDisplay;
 
+  /// `--send-file <path>`: once a session is up, offer that file exactly as the
+  /// panel's button does after the file picker resolves.
+  final String? sendFile;
+
   /// Extra arguments for `remoti-agent` (currently just the capture backend).
   List<String> get agentArgs => [if (capture != null) ...['--capture', capture!]];
 
@@ -55,6 +61,7 @@ class LaunchOptions {
     String? autoPassword;
     String? repoRoot;
     String? capture;
+    String? sendFile;
     var autoHost = false;
     var audio = false;
     int? selectDisplay;
@@ -93,6 +100,8 @@ class LaunchOptions {
           decodeFaultAfter = Duration(seconds: int.tryParse(take('--decode-fault-after') ?? '') ?? 0);
         case '--select-display':
           selectDisplay = int.tryParse(take('--select-display') ?? '');
+        case '--send-file':
+          sendFile = take('--send-file');
         case '--auto-host':
           autoHost = true;
         case '--audio':
@@ -114,6 +123,7 @@ class LaunchOptions {
       decodeFaultAfter: decodeFaultAfter,
       audio: audio,
       selectDisplay: selectDisplay,
+      sendFile: sendFile,
     );
   }
 }

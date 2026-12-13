@@ -47,6 +47,29 @@ String linkKindLabel(LinkKind? kind) => switch (kind) {
   null => 'Unknown transport',
 };
 
+/// Which way a file is moving, from the reporting machine's side.
+enum FileDirection { send, receive }
+
+FileDirection? fileDirectionFrom(String? raw) => switch (raw) {
+  'send' => FileDirection.send,
+  'receive' => FileDirection.receive,
+  _ => null,
+};
+
+/// Where a transfer stands, as the core reports it. `rejected` is a decision
+/// (too big, no space, wrong transport) and `cancelled` is an end that someone
+/// asked for; neither is a failure to retry blindly.
+enum FileState { transferring, done, cancelled, rejected, failed }
+
+FileState? fileStateFrom(String? raw) => switch (raw) {
+  'transferring' => FileState.transferring,
+  'done' => FileState.done,
+  'cancelled' => FileState.cancelled,
+  'rejected' => FileState.rejected,
+  'failed' => FileState.failed,
+  _ => null,
+};
+
 /// Agent → shell events.
 sealed class UiEvent {
   const UiEvent();
@@ -113,6 +136,24 @@ sealed class UiEvent {
           rttMs: _int(json['rttMs']) ?? 0,
           loss: _double(json['loss']) ?? 0,
           transport: linkKindFrom(_string(json['transport'])),
+          scalePercent: _int(json['scalePercent']),
+        );
+      case 'file':
+        final role = sessionRoleFrom(_string(json['role']));
+        final direction = fileDirectionFrom(_string(json['direction']));
+        final state = fileStateFrom(_string(json['state']));
+        final id = _int(json['id']);
+        if (role == null || direction == null || state == null || id == null) return null;
+        return FileEvent(
+          role: role,
+          id: id,
+          direction: direction,
+          name: _string(json['name']) ?? '',
+          bytes: _int(json['bytes']) ?? 0,
+          total: _int(json['total']) ?? 0,
+          state: state,
+          path: _string(json['path']),
+          reason: _string(json['reason']),
         );
       case 'audio':
         return AudioEvent(
@@ -279,6 +320,7 @@ class StatsEvent extends UiEvent {
     required this.loss,
     this.role,
     this.transport,
+    this.scalePercent,
   });
 
   final SessionRole? role;
@@ -287,6 +329,44 @@ class StatsEvent extends UiEvent {
   final int rttMs;
   final double loss;
   final LinkKind? transport;
+
+  /// Adaptive-resolution scale on the host side; `null` when the agent does not
+  /// report one, and 100 when the capture is sent at its native size.
+  final int? scalePercent;
+}
+
+/// One file transfer, from the first byte to its verdict. Progress events carry
+/// `bytes`; a terminal event carries `path` for a stored file and `reason` for
+/// everything else. The shell renders these fields and computes nothing it
+/// cannot see here.
+class FileEvent extends UiEvent {
+  const FileEvent({
+    required this.role,
+    required this.id,
+    required this.direction,
+    required this.name,
+    required this.bytes,
+    required this.total,
+    required this.state,
+    this.path,
+    this.reason,
+  });
+
+  final SessionRole role;
+
+  /// Per session and per role; the cancel command echoes it back with [role].
+  final int id;
+  final FileDirection direction;
+  final String name;
+  final int bytes;
+  final int total;
+  final FileState state;
+
+  /// Where the file landed (receiver) or where it was read (sender).
+  final String? path;
+
+  /// The receiver's reason on rejection and failure; the core's own words.
+  final String? reason;
 }
 
 class PermissionsEvent extends UiEvent {
@@ -393,6 +473,28 @@ abstract final class UiCommand {
   };
 
   static Map<String, Object?> permissionsCheck() => {'type': 'permissions.check'};
+
+  /// Offers a local file from this machine's host side. Only meaningful while a
+  /// viewer is connected; the core answers with `file` events.
+  static Map<String, Object?> hostSendFile(String path) => {
+    'type': 'host.sendFile',
+    'path': path,
+  };
+
+  /// Offers a local file from this machine's viewer side.
+  static Map<String, Object?> viewerSendFile(String path) => {
+    'type': 'viewer.sendFile',
+    'path': path,
+  };
+
+  /// Abandons transfer [id] on [role]'s side of the session. Ids are per role,
+  /// so the role goes with the id; the transfer only shows as cancelled when
+  /// the core reports it.
+  static Map<String, Object?> fileCancel({required SessionRole role, required int id}) => {
+    'type': 'file.cancel',
+    'id': id,
+    'role': role.name,
+  };
 
   static Map<String, Object?> permissionsRequest() => {'type': 'permissions.request'};
 
