@@ -118,46 +118,11 @@ class HostPanel extends StatelessWidget {
           const SizedBox(height: 16),
           _ClipboardNote(model: model),
           const SizedBox(height: 6),
-          if (model.hostInputUnavailable) ...[
-            Text(
-              'Erişilebilirlik izni yok: bağlanan kişi fare ve klavye kullanamaz.',
-              style: const TextStyle(fontSize: 11, color: FrekColors.warning, height: 1.35),
-            ),
-            const SizedBox(height: 6),
+          if (model.capturePermissionLost) ...[
+            _CaptureLostBanner(model: model),
+            const SizedBox(height: 12),
           ],
-          _PermissionRow(
-            label: 'Ekran Kaydı',
-            granted: model.screenPermission,
-            detail: 'Ekran görüntüsü almak için gerekli.',
-          ),
-          const SizedBox(height: 6),
-          _PermissionRow(
-            label: 'Erişilebilirlik',
-            granted: model.inputPermission,
-            detail: 'Fare ve klavye enjeksiyonu için gerekli.',
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              OutlinedButton.icon(
-                onPressed: model.requestPermissions,
-                icon: const Icon(Icons.lock_open_outlined, size: 15),
-                label: const Text('İzinleri iste'),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'İstem her iki izin için de açılır; izin verildiği anda oturum '
-                  'yeniden başlatılmadan uygulanır.',
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    height: 1.35,
-                    color: FrekColors.textMuted.withValues(alpha: 0.9),
-                  ),
-                ),
-              ),
-            ],
-          ),
+          _PermissionsCard(model: model),
           const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,
@@ -411,34 +376,234 @@ class _ClipboardNote extends StatelessWidget {
   }
 }
 
-class _PermissionRow extends StatelessWidget {
-  const _PermissionRow({required this.label, required this.granted, required this.detail});
+/// The two permissions, in the order a new user has to grant them, each with
+/// the exact place to grant it, plus a probe that proves capture really works.
+class _PermissionsCard extends StatelessWidget {
+  const _PermissionsCard({required this.model});
 
-  final String label;
-  final bool granted;
-  final String detail;
+  final AppModel model;
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Icon(
-          granted ? Icons.check_circle : Icons.error_outline,
-          size: 15,
-          color: granted ? FrekColors.accent : FrekColors.warning,
+        const Text(
+          'İZİNLER',
+          style: TextStyle(
+            fontSize: 10.5,
+            letterSpacing: 2,
+            color: FrekColors.textMuted,
+            fontWeight: FontWeight.w600,
+          ),
         ),
-        const SizedBox(width: 8),
-        Text(label, style: const TextStyle(fontSize: 12.5)),
-        const SizedBox(width: 6),
-        Expanded(
+        const SizedBox(height: 6),
+        _PermissionStep(
+          index: 1,
+          label: 'Ekran Kaydı',
+          granted: model.screenPermission,
+          path: 'Sistem Ayarları › Gizlilik ve Güvenlik › Ekran Kaydı',
+          detail: 'Ekran görüntüsü almak için gerekli.',
+        ),
+        const SizedBox(height: 6),
+        _PermissionStep(
+          index: 2,
+          label: 'Erişilebilirlik',
+          granted: model.inputPermission,
+          path: 'Sistem Ayarları › Gizlilik ve Güvenlik › Erişilebilirlik',
+          detail: 'Fare ve klavye enjeksiyonu için gerekli.',
+          // The one step the app cannot do for the user: macOS only grants
+          // Accessibility from its own pane, and the app cannot open it.
+          manual: true,
+        ),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          runSpacing: 6,
+          children: [
+            OutlinedButton.icon(
+              onPressed: model.requestPermissions,
+              icon: const Icon(Icons.lock_open_outlined, size: 15),
+              label: const Text('İzinleri iste'),
+            ),
+            OutlinedButton.icon(
+              onPressed: model.captureProbe == CaptureProbe.running ? null : model.probeCapture,
+              icon: const Icon(Icons.filter_center_focus, size: 15),
+              label: const Text('Yakalamayı dene'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          _probeLine(model),
+          style: TextStyle(
+            fontSize: 10.5,
+            height: 1.35,
+            color: switch (model.captureProbe) {
+              CaptureProbe.ok => FrekColors.accent,
+              CaptureProbe.captureBlocked => FrekColors.danger,
+              CaptureProbe.inputBlocked || CaptureProbe.unsupported => FrekColors.warning,
+              CaptureProbe.idle || CaptureProbe.running => FrekColors.textMuted,
+            },
+          ),
+        ),
+      ],
+    );
+  }
+
+  static String _probeLine(AppModel model) {
+    final reason = model.captureProbeReason;
+    final suffix = reason == null || reason.isEmpty ? '' : ' · $reason';
+    return switch (model.captureProbe) {
+      CaptureProbe.idle =>
+        'İzinler sistem bayrağından okunur; gerçekten yakalayıp yakalayamadığınızı '
+            '"Yakalamayı dene" gösterir.',
+      CaptureProbe.running => 'Ekran yakalamayı deniyorum…',
+      CaptureProbe.ok => 'Yakalama çalışıyor · ${model.captureProbeWidth}×${model.captureProbeHeight}',
+      CaptureProbe.captureBlocked => 'Ekran Kaydı çalışmıyor$suffix',
+      CaptureProbe.inputBlocked =>
+        'Yakalama çalışıyor · Erişilebilirlik kapalı: fare ve klavye enjekte edilemiyor.',
+      CaptureProbe.unsupported =>
+        'Bu ajan yakalama testini yanıtlamıyor; yakalama ancak bir izleyici bağlandığında '
+            'doğrulanır.',
+    };
+  }
+}
+
+class _PermissionStep extends StatelessWidget {
+  const _PermissionStep({
+    required this.index,
+    required this.label,
+    required this.granted,
+    required this.path,
+    required this.detail,
+    this.manual = false,
+  });
+
+  final int index;
+  final String label;
+  final bool granted;
+  final String path;
+  final String detail;
+  final bool manual;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = granted ? FrekColors.accent : FrekColors.warning;
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 16,
           child: Text(
-            granted ? 'açık' : detail,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontSize: 11, color: FrekColors.textMuted),
+            '$index',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: color),
+          ),
+        ),
+        Icon(granted ? Icons.check_circle : Icons.error_outline, size: 14, color: color),
+        const SizedBox(width: 7),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  if (manual) ...[
+                    const Pill(label: 'elle'),
+                    const SizedBox(width: 6),
+                  ],
+                  Expanded(
+                    child: Text(
+                      granted ? 'açık' : detail,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11, color: FrekColors.textMuted),
+                    ),
+                  ),
+                ],
+              ),
+              if (!granted)
+                Text(
+                  manual
+                      ? '$path — uygulama bu bölümü sizin yerinize açamaz; macOS bu izni '
+                            'yalnızca siz açtığınızda verir.'
+                      : path,
+                  style: const TextStyle(fontSize: 10.5, height: 1.35, color: FrekColors.textMuted),
+                ),
+            ],
           ),
         ),
       ],
     );
   }
 }
+
+/// A host session that ended because capture stopped working: name the
+/// permission and offer the retry, instead of "session ended".
+class _CaptureLostBanner extends StatelessWidget {
+  const _CaptureLostBanner({required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: FrekColors.danger.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: FrekColors.danger.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.screen_share_outlined, size: 14, color: FrekColors.danger),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Ekran Kaydı izni geri alınmış görünüyor',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            'Oturum bu yüzden kapandı. Sistem Ayarları › Gizlilik ve Güvenlik › Ekran Kaydı '
+            'bölümünde Frek Remote açık olmalı; açtıktan sonra erişime yeniden bağlanın.',
+            style: TextStyle(fontSize: 10.5, height: 1.35, color: FrekColors.textMuted),
+          ),
+          if (model.captureProbeReason case final reason?)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                reason,
+                style: monoStyle.copyWith(fontSize: 9.5, color: FrekColors.textMuted),
+              ),
+            ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: model.agentReady ? model.startHosting : null,
+              icon: const Icon(Icons.refresh, size: 14),
+              label: const Text('Erişimi yeniden aç'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+

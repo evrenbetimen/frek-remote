@@ -19,6 +19,11 @@ import 'settings.dart';
 
 enum HostPhase { off, opening, live }
 
+/// What the last "can this machine really capture?" check found. `unsupported`
+/// is the honest answer for an agent that does not answer the probe: the shell
+/// then says capture can only be proven by a real viewer.
+enum CaptureProbe { idle, running, ok, captureBlocked, inputBlocked, unsupported }
+
 enum ActivityKind { info, good, warn, error }
 
 class HostInfo {
@@ -313,6 +318,12 @@ class AppModel extends ChangeNotifier {
   int _clipboardTransfers = 0;
   DateTime? _streamSwitchAt;
   final List<FileTransfer> _transfers = <FileTransfer>[];
+  CaptureProbe _captureProbe = CaptureProbe.idle;
+  String? _captureProbeReason;
+  int _captureProbeWidth = 0;
+  int _captureProbeHeight = 0;
+  Timer? _captureProbeTimer;
+  bool _capturePermissionLost = false;
 
   AgentTransportState get agentState => _agentState;
   bool get agentReady => _agentState == AgentTransportState.running;
@@ -392,6 +403,20 @@ class AppModel extends ChangeNotifier {
   /// True when this machine's own host cannot inject input (missing
   /// Accessibility), which is a property of the *host* side of a session.
   bool get hostInputUnavailable => _hostInputUnavailable;
+
+  CaptureProbe get captureProbe => _captureProbe;
+
+  /// The capture layer's own words when the probe failed.
+  String? get captureProbeReason => _captureProbeReason;
+
+  int get captureProbeWidth => _captureProbeWidth;
+
+  int get captureProbeHeight => _captureProbeHeight;
+
+  /// True when a host session ended because screen capture stopped working —
+  /// the usual cause is a permission that was taken back after it was granted.
+  bool get capturePermissionLost => _capturePermissionLost;
+
   LinkStats get linkStats => _linkStats;
   StreamStats get stream => _stream;
   List<RecentPeer> get recentPeers => _recentPeers;
@@ -542,6 +567,7 @@ class AppModel extends ChangeNotifier {
 
   Future<void> startHosting() async {
     if (!agentReady) return;
+    _capturePermissionLost = false;
     _hostPhase = HostPhase.opening;
     _note('Erişim açılıyor…', ActivityKind.info);
     _send(UiCommand.hostStart(allowControl: _allowControl));
@@ -686,6 +712,32 @@ class AppModel extends ChangeNotifier {
     _send(UiCommand.permissionsCheck());
   }
 
+  /// Asks the agent to prove capture works right now (open the backend, grab one
+  /// frame). A TCC flag that reads "granted" can still fail to capture, so the
+  /// probe — not the flag — is what the panel reports as a working permission.
+  void probeCapture() {
+    if (!agentReady || _captureProbe == CaptureProbe.running) return;
+    _captureProbe = CaptureProbe.running;
+    _captureProbeReason = null;
+    _note('Ekran yakalama deneniyor…', ActivityKind.info);
+    _send(UiCommand.permissionsCheck());
+    _send(UiCommand.captureProbe());
+    _captureProbeTimer?.cancel();
+    // An agent from before this command stays silent; say so instead of
+    // spinning or claiming a result it never gave.
+    _captureProbeTimer = Timer(const Duration(seconds: 3), () {
+      if (_captureProbe != CaptureProbe.running) return;
+      _captureProbe = CaptureProbe.unsupported;
+      _note(
+        'Ajan yakalama testini yanıtlamıyor; ekran yakalama yalnızca bir izleyici bağlandığında '
+        'doğrulanabilir',
+        ActivityKind.warn,
+      );
+      notifyListeners();
+    });
+    notifyListeners();
+  }
+
   void requestKeyframe() {
     _keyframeRequests++;
     _send(UiCommand.viewerRequestKeyframe());
@@ -763,6 +815,7 @@ class AppModel extends ChangeNotifier {
   }
 
   Future<void> shutdown() async {
+    _captureProbeTimer?.cancel();
     _reportTimer?.cancel();
     _reportTimer = null;
     _send(UiCommand.shutdown());
@@ -900,6 +953,29 @@ class AppModel extends ChangeNotifier {
           transport: transport ?? _linkStats.transport,
           scalePercent: scalePercent,
         );
+      case CaptureProbeEvent(:final ok, :final reason, :final width, :final height):
+        _captureProbeTimer?.cancel();
+        _captureProbeTimer = null;
+        _captureProbe = ok
+            ? (_hostInputUnavailable || !_inputPermission ? CaptureProbe.inputBlocked : CaptureProbe.ok)
+            : CaptureProbe.captureBlocked;
+        _captureProbeReason = reason;
+        _captureProbeWidth = width;
+        _captureProbeHeight = height;
+        if (ok) {
+          _capturePermissionLost = false;
+          _note(
+            _captureProbe == CaptureProbe.ok
+                ? 'Ekran yakalama çalışıyor · ${width}x$height'
+                : 'Ekran yakalama çalışıyor; fare ve klavye enjekte edilemiyor · Erişilebilirlik kapalı',
+            _captureProbe == CaptureProbe.ok ? ActivityKind.good : ActivityKind.warn,
+          );
+        } else {
+          _note(
+            'Ekran yakalama başarısız${reason != null ? ' · $reason' : ''}',
+            ActivityKind.error,
+          );
+        }
       case FileEvent():
         _onFile(event);
       case PermissionsEvent(:final screen, :final input):
@@ -989,6 +1065,13 @@ class AppModel extends ChangeNotifier {
           '${_roleLabel(role)} oturumu bitti${reason != null ? ' · $reason' : ''}',
           ActivityKind.warn,
         );
+        if (role == SessionRole.host && reason != null && _isCapturePermissionLoss(reason)) {
+          // The session did not "just end": capture stopped working, which is
+          // almost always a permission taken back outside the app.
+          _capturePermissionLost = true;
+          _captureProbe = CaptureProbe.captureBlocked;
+          _captureProbeReason = reason;
+        }
         // Link and stream counters belong to the viewer session.
         if (role == SessionRole.viewer) {
           _linkStats = LinkStats.empty;
@@ -1351,6 +1434,16 @@ class AppModel extends ChangeNotifier {
   void _report() {
     _send(UiCommand.viewerReport(framesDropped: _unreportedDrops, decodeQueue: 0));
     _unreportedDrops = 0;
+  }
+
+  /// The core's capture error, as it reaches the shell in a session end reason
+  /// ("capture: screen capture permission denied: display image unavailable
+  /// (permission revoked?)") or an `error` event with this code.
+  static bool _isCapturePermissionLoss(String text) {
+    final lower = text.toLowerCase();
+    return lower.contains('screen capture permission denied') ||
+        lower.contains('screen recording') ||
+        lower.contains('capture_permission');
   }
 
   void _clearDisplays() {
