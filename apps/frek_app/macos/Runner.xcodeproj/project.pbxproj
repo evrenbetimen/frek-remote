@@ -440,7 +440,25 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
-			shellScript = "set -e\nAGENT=\"$SRCROOT/../../../target/release/remoti-agent\"\nDEST=\"$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Resources/bin\"\nif [ -x \"$AGENT\" ]; then\n  mkdir -p \"$DEST\"\n  cp -f \"$AGENT\" \"$DEST/remoti-agent\"\n  if [ \"$CODE_SIGNING_ALLOWED\" = \"NO\" ]; then\n    /usr/bin/codesign --force --sign - \"$DEST/remoti-agent\" || true\n  else\n    /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --options runtime --timestamp=none \"$DEST/remoti-agent\"\n  fi\nelse\n  echo \"warning: $AGENT is missing; build it with cargo build --release -p remoti-core --bin remoti-agent\"\nfi\n";
+			shellScript = "set -e
+AGENT=\"${FREK_AGENT_BIN:-$SRCROOT/../../../target/release/remoti-agent}\"
+DEST=\"$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH/Resources/bin\"
+if [ ! -x \"$AGENT\" ]; then
+  if [ \"$CONFIGURATION\" = \"Release\" ]; then
+    echo \"error: $AGENT is missing; a release bundle must embed the agent. Run apps/frek_app/tool/package_macos.sh, or: cargo build --release --locked -p remoti-core --bin remoti-agent\" >&2
+    exit 1
+  fi
+  echo \"warning: $AGENT is missing; build it with cargo build --release -p remoti-core --bin remoti-agent\" >&2
+  exit 0
+fi
+mkdir -p \"$DEST\"
+cp -f \"$AGENT\" \"$DEST/remoti-agent\"
+if [ \"$CODE_SIGNING_ALLOWED\" = \"NO\" ]; then
+  /usr/bin/codesign --force --sign - \"$DEST/remoti-agent\" || true
+else
+  /usr/bin/codesign --force --sign \"${EXPANDED_CODE_SIGN_IDENTITY:--}\" --options runtime --timestamp=none \"$DEST/remoti-agent\"
+fi
+";
 		};
 /* End PBXShellScriptBuildPhase section */
 
