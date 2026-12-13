@@ -122,6 +122,9 @@ class _FrekAppState extends State<FrekApp> {
     }
 
     if (_scriptStarted || !_model.signalingConnected) return;
+    // A scripted run must not be swallowed while the agent is still coming up:
+    // startHosting/connect are no-ops until it is running.
+    if (!_model.agentReady) return;
     _scriptStarted = true;
     if (widget.options.autoHost) {
       debugPrint('[selfcheck] auto-host: starting host');
