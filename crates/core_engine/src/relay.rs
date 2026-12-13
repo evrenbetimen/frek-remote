@@ -71,7 +71,7 @@ async fn run_pump<S>(ws: tokio_tungstenite::WebSocketStream<S>, pump: RawLinkPum
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let RawLinkPump { mut control_rx, mut video_rx, inbound_tx, stats_tx, cancel, done } = pump;
+    let RawLinkPump { mut control_rx, mut video_rx, mut audio_rx, inbound_tx, stats_tx, cancel, done } = pump;
     let (mut sink, mut stream) = ws.split();
 
     let writer = async {
@@ -87,6 +87,10 @@ where
                 rec = video_rx.recv() => {
                     let Some(rec) = rec else { return };
                     if sink.send(frame(Channel::Video, rec)).await.is_err() { return }
+                }
+                rec = audio_rx.recv() => {
+                    let Some(rec) = rec else { return };
+                    if sink.send(frame(Channel::Audio, rec)).await.is_err() { return }
                 }
                 _ = tick.tick() => {
                     let snapshot = TransportStats { video_backlog: video_rx.len(), ..TransportStats::default() };
@@ -111,6 +115,7 @@ where
             let channel = match tag {
                 1 => Channel::Control,
                 2 => Channel::Video,
+                3 => Channel::Audio,
                 other => {
                     warn!(tag = other, "unknown relay channel; closing");
                     return;
@@ -119,8 +124,8 @@ where
             let item = (channel, rec.to_vec());
             let sent = match channel {
                 Channel::Control => inbound_tx.send(item).await.is_ok(),
-                // Drop video rather than stall the shared TCP stream.
-                Channel::Video => {
+                // Drop media rather than stall the shared TCP stream.
+                Channel::Video | Channel::Audio => {
                     !matches!(inbound_tx.try_send(item), Err(tokio::sync::mpsc::error::TrySendError::Closed(_)))
                 }
             };

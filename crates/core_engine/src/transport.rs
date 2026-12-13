@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use remoti_proto::bytes::Bytes;
-use remoti_proto::wire::{Channel, VideoFrame, WireMessage};
+use remoti_proto::wire::{AudioFrame, Channel, VideoFrame, WireMessage};
 use remoti_proto::{decode_binary, encode_binary};
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -22,6 +22,9 @@ use crate::handshake::{HandshakeError, Role, SessionSecrets};
 /// dropped at the source instead of building latency.
 pub const CONTROL_QUEUE: usize = 256;
 pub const VIDEO_QUEUE: usize = 3;
+/// 8 frames is 160 ms of audio: enough to ride out a video-sized burst, small
+/// enough that a stalled link never grows latency without bound.
+pub const AUDIO_QUEUE: usize = 8;
 pub const INBOUND_QUEUE: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -66,6 +69,7 @@ pub struct RawLink {
     pub kind: LinkKind,
     pub control_tx: mpsc::Sender<Vec<u8>>,
     pub video_tx: mpsc::Sender<Vec<u8>>,
+    pub audio_tx: mpsc::Sender<Vec<u8>>,
     pub inbound_rx: mpsc::Receiver<(Channel, Vec<u8>)>,
     pub stats_rx: watch::Receiver<TransportStats>,
     /// Cancelling tears the transport down (after flushing control records).
@@ -78,6 +82,7 @@ pub struct RawLink {
 pub struct RawLinkPump {
     pub control_rx: mpsc::Receiver<Vec<u8>>,
     pub video_rx: mpsc::Receiver<Vec<u8>>,
+    pub audio_rx: mpsc::Receiver<Vec<u8>>,
     pub inbound_tx: mpsc::Sender<(Channel, Vec<u8>)>,
     pub stats_tx: watch::Sender<TransportStats>,
     pub cancel: CancellationToken,
@@ -90,12 +95,22 @@ pub const FLUSH_TIMEOUT: Duration = Duration::from_millis(300);
 pub fn raw_link(kind: LinkKind, cancel: CancellationToken) -> (RawLink, RawLinkPump) {
     let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
     let (video_tx, video_rx) = mpsc::channel(VIDEO_QUEUE);
+    let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE);
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
     let (stats_tx, stats_rx) = watch::channel(TransportStats::default());
     let done = CancellationToken::new();
     (
-        RawLink { kind, control_tx, video_tx, inbound_rx, stats_rx, cancel: cancel.clone(), done: done.clone() },
-        RawLinkPump { control_rx, video_rx, inbound_tx, stats_tx, cancel, done },
+        RawLink {
+            kind,
+            control_tx,
+            video_tx,
+            audio_tx,
+            inbound_rx,
+            stats_rx,
+            cancel: cancel.clone(),
+            done: done.clone(),
+        },
+        RawLinkPump { control_rx, video_rx, audio_rx, inbound_tx, stats_tx, cancel, done },
     )
 }
 
@@ -113,6 +128,7 @@ pub struct SecureSender {
     secrets: Arc<SessionSecrets>,
     control_tx: mpsc::Sender<Vec<u8>>,
     video_tx: mpsc::Sender<Vec<u8>>,
+    audio_tx: mpsc::Sender<Vec<u8>>,
 }
 
 impl SecureSender {
@@ -122,6 +138,7 @@ impl SecureSender {
         match msg.channel() {
             Channel::Control => self.control_tx.send(rec).await.map_err(|_| LinkError::Closed),
             Channel::Video => self.video_tx.send(rec).await.map_err(|_| LinkError::Closed),
+            Channel::Audio => self.audio_tx.send(rec).await.map_err(|_| LinkError::Closed),
         }
     }
 
@@ -134,6 +151,19 @@ impl SecureSender {
         };
         let plain = encode_binary(&WireMessage::VideoFrame(frame))?;
         permit.send(self.secrets.sealer.seal(Channel::Video, &plain)?);
+        Ok(VideoSend::Queued)
+    }
+
+    /// Non-blocking audio send. Audio is realtime: when the queue is full the
+    /// frame is dropped rather than allowed to build delay.
+    pub fn try_send_audio(&self, frame: AudioFrame) -> Result<VideoSend, LinkError> {
+        let permit = match self.audio_tx.try_reserve() {
+            Ok(p) => p,
+            Err(mpsc::error::TrySendError::Full(())) => return Ok(VideoSend::Dropped),
+            Err(mpsc::error::TrySendError::Closed(())) => return Err(LinkError::Closed),
+        };
+        let plain = encode_binary(&WireMessage::AudioFrame(frame))?;
+        permit.send(self.secrets.sealer.seal(Channel::Audio, &plain)?);
         Ok(VideoSend::Queued)
     }
 }
@@ -153,7 +183,12 @@ impl SecureLink {
     pub async fn establish(raw: RawLink, secrets: Arc<SessionSecrets>, wait: Duration) -> Result<Self, LinkError> {
         let mut link = SecureLink {
             kind: raw.kind,
-            sender: SecureSender { secrets: secrets.clone(), control_tx: raw.control_tx, video_tx: raw.video_tx },
+            sender: SecureSender {
+                secrets: secrets.clone(),
+                control_tx: raw.control_tx,
+                video_tx: raw.video_tx,
+                audio_tx: raw.audio_tx,
+            },
             stats: raw.stats_rx,
             cancel: raw.cancel,
             done: raw.done,

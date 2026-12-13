@@ -45,6 +45,7 @@ thiserror.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 xxhash-rust.workspace = true
+rusty-opus.workspace = true
 rav1e = { workspace = true, optional = true }
 openh264 = { workspace = true, optional = true }
 

@@ -2,6 +2,7 @@
 //! with TCP fallback, adaptive rate control and sanitized input injection.
 
 pub mod agent;
+pub mod audio;
 pub mod capture;
 pub mod color;
 pub mod congestion;

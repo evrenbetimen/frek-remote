@@ -17,6 +17,18 @@ pub struct VideoFrame {
     pub data: Bytes,
 }
 
+/// One Opus packet. Audio rides its own QUIC stream, so a peer that predates
+/// audio never subscribes to it and is unaffected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioFrame {
+    pub seq: u64,
+    /// Capture timestamp in microseconds since session start (host clock), the
+    /// same clock as [`VideoFrame::pts_us`].
+    pub pts_us: u64,
+    /// Opus packet (20 ms at 48 kHz).
+    pub data: Bytes,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMessage {
     /// First record on every transport: proves both sides derived the same
@@ -31,6 +43,7 @@ pub enum WireMessage {
         fps: u16,
     },
     VideoFrame(VideoFrame),
+    AudioFrame(AudioFrame),
     Input(InputEvent),
     KeyframeRequest,
     /// Viewer feedback used by the host's rate controller in addition to
@@ -62,6 +75,7 @@ impl WireMessage {
     pub fn channel(&self) -> Channel {
         match self {
             WireMessage::VideoFrame(_) => Channel::Video,
+            WireMessage::AudioFrame(_) => Channel::Audio,
             _ => Channel::Control,
         }
     }
@@ -72,4 +86,5 @@ impl WireMessage {
 pub enum Channel {
     Control = 1,
     Video = 2,
+    Audio = 3,
 }
