@@ -1,7 +1,7 @@
 {
   "name": "@remoti/desktop",
   "productName": "Frek Remote",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Frek Remote desktop shell (Electron + React)",
   "author": {
