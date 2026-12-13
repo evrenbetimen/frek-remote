@@ -102,6 +102,11 @@ sealed class UiEvent {
           capturing: json['capturing'] == true,
           reason: _string(json['reason']),
         );
+      case 'input.available':
+        return InputAvailableEvent(
+          available: json['available'] == true,
+          reason: _string(json['reason']),
+        );
       case 'permissions':
         return PermissionsEvent(
           screen: json['screen'] == true,
@@ -221,6 +226,15 @@ class AudioEvent extends UiEvent {
   final SessionRole role;
   final bool enabled;
   final bool capturing;
+  final String? reason;
+}
+
+/// Whether this machine's host can inject remote input at all (macOS
+/// Accessibility). Separate from the viewer's control grant.
+class InputAvailableEvent extends UiEvent {
+  const InputAvailableEvent({required this.available, this.reason});
+
+  final bool available;
   final String? reason;
 }
 

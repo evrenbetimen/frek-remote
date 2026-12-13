@@ -114,6 +114,13 @@ class HostPanel extends StatelessWidget {
             style: const TextStyle(fontSize: 10.5, color: FrekColors.textMuted, height: 1.35),
           ),
           const SizedBox(height: 6),
+          if (model.hostInputUnavailable) ...[
+            Text(
+              'Erişilebilirlik izni yok: bağlanan kişi fare ve klavye kullanamaz.',
+              style: const TextStyle(fontSize: 11, color: FrekColors.warning, height: 1.35),
+            ),
+            const SizedBox(height: 6),
+          ],
           _PermissionRow(
             label: 'Ekran Kaydı',
             granted: model.screenPermission,
@@ -136,8 +143,8 @@ class HostPanel extends StatelessWidget {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'macOS Erişilebilirlik iznini kendisi sormaz; Sistem Ayarları > '
-                  'Gizlilik ve Güvenlik bölümünden elle verin.',
+                  'İstem her iki izin için de açılır; izin verildiği anda oturum '
+                  'yeniden başlatılmadan uygulanır.',
                   style: TextStyle(
                     fontSize: 10.5,
                     height: 1.35,

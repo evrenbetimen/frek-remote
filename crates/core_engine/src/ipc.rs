@@ -168,6 +168,15 @@ pub enum UiEvent {
     },
     #[serde(rename = "permissions")]
     Permissions { screen: bool, input: bool },
+    /// Whether this machine's host can inject remote input right now, and why
+    /// not. macOS Accessibility is granted outside the app, so it can change
+    /// mid-session.
+    #[serde(rename = "input.available")]
+    InputAvailable {
+        available: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "error")]
     Error { code: &'static str, message: String },
 }
