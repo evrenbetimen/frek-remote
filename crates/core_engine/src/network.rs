@@ -18,13 +18,13 @@
 //!   newer frames behind it (no head-of-line blocking across frames).
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt as _;
 use futures_util::Stream;
+use futures_util::StreamExt as _;
 use futures_util::stream::{self, FuturesUnordered};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
@@ -263,11 +263,7 @@ fn plausible(addr: &SocketAddr) -> bool {
 }
 
 /// Gathers host + server-reflexive candidates, one set per bound family.
-pub async fn gather_candidates(
-    sockets: &Sockets,
-    stun_servers: &[String],
-    rng: &SystemRandom,
-) -> Vec<Candidate> {
+pub async fn gather_candidates(sockets: &Sockets, stun_servers: &[String], rng: &SystemRandom) -> Vec<Candidate> {
     let mut out = Vec::new();
     let locals = local_ips(&sockets.families());
     // Host candidates first, IPv4 before IPv6, so peers dial the family most
@@ -394,7 +390,11 @@ pub struct QuicHost {
 }
 
 impl QuicHost {
-    pub fn new(sockets: Sockets, cert: &HostCertificate, viewer_candidates: &[Candidate]) -> Result<Self, NetworkError> {
+    pub fn new(
+        sockets: Sockets,
+        cert: &HostCertificate,
+        viewer_candidates: &[Candidate],
+    ) -> Result<Self, NetworkError> {
         let mut tls = rustls::ServerConfig::builder_with_provider(provider())
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()
@@ -890,41 +890,24 @@ mod tests {
 
     /// The real shape: the host punches at the viewer's advertised candidates
     /// while the viewer dials. Every other test passes an empty list here, so
-    /// this is the only one that exercises punching on both sides.
+    /// this is the only one that exercises punching on both sides. Loopback, so
+    /// it does not depend on the host's LAN stack carrying UDP to itself.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quic_connects_while_both_sides_punch() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let Some(lan) = primary_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))) else { return };
 
         let host_sockets = bind_udp(0).await.unwrap();
         let host_v4 = host_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
         let viewer_sockets = bind_udp(0).await.unwrap();
         let viewer_v4 = viewer_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
 
-        // What each side would advertise: the interface address per family.
-        let viewer_candidates: Vec<Candidate> = std::iter::once(Candidate {
-            addr: SocketAddr::new(lan, viewer_v4),
-            kind: CandidateKind::Host,
-        })
-        .chain(
-            viewer_sockets
-                .v6
-                .as_ref()
-                .and_then(|s| primary_local_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888))).map(|ip| SocketAddr::new(ip, s.local_addr().unwrap().port())))
-                .map(|addr| Candidate { addr, kind: CandidateKind::Host }),
-        )
-        .collect();
-        eprintln!("SPIKE viewer advertises {viewer_candidates:?}");
+        let localhost = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let viewer_candidates =
+            vec![Candidate { addr: SocketAddr::new(localhost, viewer_v4), kind: CandidateKind::Host }];
 
         let cert = HostCertificate::generate().unwrap();
         let host = QuicHost::new(host_sockets, &cert, &viewer_candidates).unwrap();
-        let mut host_candidates = vec![Candidate {
-            addr: SocketAddr::new(lan, host_v4),
-            kind: CandidateKind::Host,
-        }];
-        if let Some(v6) = host_v4.checked_add(0) {
-            let _ = v6;
-        }
+        let host_candidates = [Candidate { addr: SocketAddr::new(localhost, host_v4), kind: CandidateKind::Host }];
 
         let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
         let link = timeout(
@@ -939,7 +922,36 @@ mod tests {
         link.control_tx.send(vec![3, 1]).await.unwrap();
         let (_, payload) = timeout(Duration::from_secs(5), host_link.inbound_rx.recv()).await.unwrap().unwrap();
         assert_eq!(payload, vec![3, 1]);
-        host_candidates.clear();
+    }
+
+    /// The second socket carries the connection when the peer is reachable over
+    /// IPv6, which is the whole point of binding both families.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_connects_over_ipv6_loopback() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+
+        let host_sockets = bind_udp(0).await.unwrap();
+        let Some(v6) = host_sockets.v6.as_ref() else { return };
+        let v6_port = v6.local_addr().unwrap().port();
+
+        let cert = HostCertificate::generate().unwrap();
+        let host = QuicHost::new(host_sockets, &cert, &[]).unwrap();
+        let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
+
+        let targets =
+            [Candidate { addr: SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), v6_port), kind: CandidateKind::Host }];
+        let link = timeout(
+            Duration::from_secs(8),
+            connect_viewer(bind_udp(0).await.unwrap(), &targets, cert.sha256, Duration::from_secs(8)),
+        )
+        .await
+        .expect("ipv6 connect timed out")
+        .expect("ipv6 connect failed");
+        let mut host_link = accept.await.unwrap().expect("host never accepted the ipv6 viewer");
+
+        link.control_tx.send(vec![6, 1]).await.unwrap();
+        let (_, payload) = timeout(Duration::from_secs(5), host_link.inbound_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(payload, vec![6, 1]);
     }
 
     /// A reachable STUN responder is queried even when the host has no default
