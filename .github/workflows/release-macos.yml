@@ -1,0 +1,114 @@
+name: Release (macOS app)
+
+# Builds the Flutter desktop app (apps/frek_app) into "Frek Remote.app" + a
+# .dmg on a macOS runner, uploads them as a workflow artifact, and attaches them
+# to the GitHub release for a v* tag.
+#
+# The bundle is ad-hoc signed, not notarized (no Developer ID exists yet), so a
+# downloaded copy needs right-click → Open or `xattr -d com.apple.quarantine`
+# on first launch. RELEASE.md explains that, and where the Developer ID +
+# notarization step slots in.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to build, without the leading v (e.g. 0.2.0)
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-macos-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  VERSION: ${{ inputs.version || github.ref_name }}
+
+jobs:
+  macos-app:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The agent is the slow half (release profile is LTO + one codegen unit).
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.5' # keep in step with apps/frek_app/pubspec.yaml
+          channel: stable
+          cache: true
+
+      - name: Build the app and the dmg
+        run: apps/frek_app/tool/package_macos.sh --version "${VERSION#v}"
+
+      - name: Show what was built
+        run: |
+          ls -lh dist/
+          cat dist/Frek-Remote-*.dmg.sha256
+          codesign -dv --verbose=2 "apps/frek_app/build/macos/Build/Products/Release/Frek Remote.app" 2>&1 | head -20
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frek-remote-macos-${{ env.VERSION }}
+          if-no-files-found: error
+          path: |
+            dist/Frek-Remote-*.dmg
+            dist/Frek-Remote-*.dmg.sha256
+
+      # ---------------------------------------------------------------------
+      # Developer ID seam.
+      #
+      # Nothing below runs today: there is no Apple Developer ID certificate,
+      # so package_macos.sh ad-hoc signs the bundle and the app is not
+      # notarized. When the certificate exists, add these secrets —
+      #   MACOS_CERTIFICATE       base64 of the Developer ID Application .p12
+      #   MACOS_CERTIFICATE_PWD   its password
+      #   MACOS_KEYCHAIN_PWD      any password for the throwaway keychain
+      #   APPLE_ID, APPLE_TEAM_ID, APPLE_APP_PASSWORD
+      # — then drop `if: false` from the step, sign the bundle with
+      # RELEASE_IDENTITY, and run notarytool + stapler on the .dmg. The exact
+      # commands are in RELEASE.md.
+      # ---------------------------------------------------------------------
+      - name: Sign with Developer ID and notarize (not configured)
+        if: false
+        env:
+          MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+        run: |
+          echo "No Developer ID configured; the dmg stays ad-hoc signed." >&2
+          exit 1
+
+      - name: Attach to the GitHub release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            dist/Frek-Remote-*.dmg
+            dist/Frek-Remote-*.dmg.sha256
+          body: |
+            Frek Remote for macOS (${{ env.VERSION }}).
+
+            **This build is ad-hoc signed, not notarized.** On first launch macOS
+            blocks it: right-click the app → **Open**, or run
+
+            ```
+            xattr -d com.apple.quarantine "/Applications/Frek Remote.app"
+            ```
+
+            macOS 12.0 or newer, Apple Silicon. The app asks for Screen
+            Recording (to share this screen) and Accessibility (to control the
+            remote one) in System Settings → Privacy & Security.
+
+            Verify the download with `shasum -a 256 -c Frek-Remote-${{ env.VERSION }}.dmg.sha256`.
+            See RELEASE.md in the repository for the full release procedure.
