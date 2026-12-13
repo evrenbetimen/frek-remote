@@ -182,6 +182,9 @@ impl Agent {
             UiCommand::PermissionsCheck => self.report_permissions(),
             UiCommand::PermissionsRequest => {
                 capture::request_permission();
+                // Accessibility is a separate TCC decision that a shell cannot
+                // raise by itself, so the core prompts for it here.
+                input::request_permission();
                 self.report_permissions();
             }
             UiCommand::Shutdown => {}
