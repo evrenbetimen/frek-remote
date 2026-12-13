@@ -153,7 +153,14 @@ server on the same machine. `REMOTI_SIGNALING_URL` still sets the default when n
 
 ## Releases
 
-Pushing a `v*` tag runs `.github/workflows/release.yml`. It builds the agent with `--features av1-asm`, packages a
+The current macOS app is the Flutter shell in `apps/frek_app`. Build its distributable with
+`apps/frek_app/tool/package_macos.sh` (app + DMG into `dist/`), or let
+`.github/workflows/release-macos.yml` do it on a macOS runner for a `v*` tag. [RELEASE.md](RELEASE.md)
+covers the procedure, what the artifact contains, the ad-hoc signing / Gatekeeper consequence and the
+permissions the app asks for.
+
+The Electron desktop app keeps its own, older release path: pushing a `v*` tag runs
+`.github/workflows/release.yml`. It builds the agent with `--features av1-asm`, packages a
 Windows NSIS installer and a macOS (arm64, 12.3+) DMG and ZIP with electron-builder, builds the Linux signaling
 server tarball, and attaches everything plus `SHA256SUMS.txt` to a draft GitHub release.
 

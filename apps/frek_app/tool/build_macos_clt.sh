@@ -69,7 +69,7 @@ echo "==> bundle"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources/bin" "$CONTENTS/Frameworks"
 cp -R "$OUT/App.framework" "$CONTENTS/Frameworks/"
 cp -R "$OUT/FlutterMacOS.framework" "$CONTENTS/Frameworks/"
-cp ../../assets/branding/tauri/icon.icns "$CONTENTS/Resources/frek.icns"
+cp ../../assets/branding/tauri/icon.icns "$CONTENTS/Resources/AppIcon.icns"
 
 # Ship the agent next to the app: the shell supervises it as a child process.
 AGENT_BIN="../../target/release/remoti-agent"
@@ -92,7 +92,6 @@ sed \
 
 # macOS permission strings, matching the Electron build so the TCC prompts read
 # the same in both shells.
-/usr/libexec/PlistBuddy -c "Set :CFBundleIconFile frek" "$CONTENTS/Info.plist" >/dev/null
 /usr/libexec/PlistBuddy -c \
   "Add :NSScreenCaptureUsageDescription string Frek Remote, bu bilgisayarın ekranını bağlanan kişiye paylaşmak için ekran kaydına erişir." \
   "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
