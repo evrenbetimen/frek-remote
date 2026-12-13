@@ -11,6 +11,7 @@ import '../agent/transport.dart';
 import '../agent/video_decoder.dart';
 import '../launch_options.dart';
 import '../state/app_model.dart';
+import '../state/menu_bar.dart';
 import '../state/settings.dart';
 import 'app_scope.dart';
 import 'shell.dart';
@@ -39,6 +40,7 @@ class FrekApp extends StatefulWidget {
 class _FrekAppState extends State<FrekApp> {
   late final AppModel _model;
   final StageKeyboard _keyboard = StageKeyboard();
+  final MenuBarBridge _menuBar = MenuBarBridge();
   bool _scriptStarted = false;
   Timer? _exitTimer;
 
@@ -54,6 +56,7 @@ class _FrekAppState extends State<FrekApp> {
       decoderFactory: widget.decoderFactory,
     );
     _model.addListener(_onModelChanged);
+    _menuBar.bind(_model);
     unawaited(_model.initialize());
     if (widget.options.exitAfter case final exitAfter?) {
       _exitTimer = Timer(exitAfter, () async {
@@ -185,6 +188,7 @@ class _FrekAppState extends State<FrekApp> {
   @override
   void dispose() {
     _exitTimer?.cancel();
+    _menuBar.dispose();
     _model.removeListener(_onModelChanged);
     unawaited(_model.shutdown());
     _model.dispose();
@@ -195,13 +199,16 @@ class _FrekAppState extends State<FrekApp> {
   Widget build(BuildContext context) {
     return AppScope(
       model: _model,
-      child: StageKeyboardScope(
-        keyboard: _keyboard,
-        child: MaterialApp(
-          title: 'Frek Remote',
-          debugShowCheckedModeBanner: false,
-          theme: buildFrekTheme(),
-          home: const ShellScreen(),
+      child: MenuBarScope(
+        bridge: _menuBar,
+        child: StageKeyboardScope(
+          keyboard: _keyboard,
+          child: MaterialApp(
+            title: 'Frek Remote',
+            debugShowCheckedModeBanner: false,
+            theme: buildFrekTheme(),
+            home: const ShellScreen(),
+          ),
         ),
       ),
     );
