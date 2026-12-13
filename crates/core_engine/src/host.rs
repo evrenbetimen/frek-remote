@@ -112,6 +112,13 @@ pub async fn run(ctx: HostContext, mut route: Route, viewer: DeviceId, offer: Of
         }
         Err(e) => {
             warn!(%viewer, error = %e, "host session ended with error");
+            // A permission failure is a different thing from a capture bug: say
+            // so in a code the shell can show, not only in the session reason.
+            if let SessionError::Capture(message) = &e
+                && crate::capture::probe::is_permission_denied(message)
+            {
+                ctx.ui.event(UiEvent::Error { code: "capture_permission", message: message.clone() });
+            }
             emit(SessionState::Ended, None, Some(e.to_string()));
             HostOutcome::Ended
         }

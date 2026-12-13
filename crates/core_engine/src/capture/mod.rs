@@ -13,6 +13,7 @@ use crate::frame::{Frame, Rect};
 mod dxgi;
 #[cfg(target_os = "macos")]
 mod macos;
+pub mod probe;
 #[cfg(target_os = "macos")]
 mod sck;
 mod synthetic;
