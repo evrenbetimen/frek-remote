@@ -227,13 +227,18 @@ impl Agent {
                     self.error("file_offer", "dosya göndermek için önce bir oturuma bağlanılmalı");
                 }
             }
-            UiCommand::FileCancel { id } => {
-                // Ids are per session and each role has its own outbox, so
-                // cancelling on both is harmless and never misses the target.
-                if let Some(h) = &self.host {
+            UiCommand::FileCancel { id, role } => {
+                // Names are per session: a shell that knows which role owns the
+                // transfer says so; without a role both are asked and the one
+                // that does not know the id does nothing.
+                if role != Some(SessionRole::Viewer)
+                    && let Some(h) = &self.host
+                {
                     h.files.to(FileCommand::Cancel(id));
                 }
-                if let Some(v) = &self.viewer {
+                if role != Some(SessionRole::Host)
+                    && let Some(v) = &self.viewer
+                {
                     v.files.to(FileCommand::Cancel(id));
                 }
             }
