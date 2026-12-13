@@ -167,6 +167,13 @@ sealed class UiEvent {
           available: json['available'] == true,
           reason: _string(json['reason']),
         );
+      case 'capture.probe':
+        return CaptureProbeEvent(
+          ok: json['ok'] == true,
+          reason: _string(json['reason']),
+          width: _int(json['width']) ?? 0,
+          height: _int(json['height']) ?? 0,
+        );
       case 'permissions':
         return PermissionsEvent(
           screen: json['screen'] == true,
@@ -369,6 +376,25 @@ class FileEvent extends UiEvent {
   final String? reason;
 }
 
+/// The answer to [`UiCommand.captureProbe`]: the agent opened the capture
+/// backend and grabbed one frame. This is the only way to tell a stale TCC flag
+/// from a working pipeline — a granted permission can still fail to capture.
+class CaptureProbeEvent extends UiEvent {
+  const CaptureProbeEvent({
+    required this.ok,
+    this.reason,
+    this.width = 0,
+    this.height = 0,
+  });
+
+  final bool ok;
+
+  /// The capture layer's own words when the probe failed.
+  final String? reason;
+  final int width;
+  final int height;
+}
+
 class PermissionsEvent extends UiEvent {
   const PermissionsEvent({required this.screen, required this.input});
 
@@ -497,6 +523,11 @@ abstract final class UiCommand {
   };
 
   static Map<String, Object?> permissionsRequest() => {'type': 'permissions.request'};
+
+  /// Asks the agent to prove screen capture works right now by opening the
+  /// backend and grabbing one frame. An agent that does not know this command
+  /// stays silent, which the shell reports as "cannot prove it here".
+  static Map<String, Object?> captureProbe() => {'type': 'capture.probe'};
 
   static Map<String, Object?> shutdown() => {'type': 'shutdown'};
 }
