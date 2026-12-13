@@ -118,6 +118,10 @@ class HostPanel extends StatelessWidget {
           const SizedBox(height: 16),
           _ClipboardNote(model: model),
           const SizedBox(height: 6),
+          if (model.hostOpeningFailure != HostOpeningFailure.none) ...[
+            _HostOpeningBanner(model: model),
+            const SizedBox(height: 12),
+          ],
           if (model.capturePermissionLost) ...[
             _CaptureLostBanner(model: model),
             const SizedBox(height: 12),
@@ -549,6 +553,67 @@ class _PermissionStep extends StatelessWidget {
 
 /// A host session that ended because capture stopped working: name the
 /// permission and offer the retry, instead of "session ended".
+/// `Erişim açılıyor…` used to be the last word when the agent was not there to
+/// take `host.start`. This says which of the three things happened instead.
+class _HostOpeningBanner extends StatelessWidget {
+  const _HostOpeningBanner({required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final detail = switch (model.hostOpeningFailure) {
+      HostOpeningFailure.agentRestarted =>
+        'Ajan tam bu sırada yeniden başladı ve istek kayboldu. Yeniden deneyin.',
+      HostOpeningFailure.agentError =>
+        'Ajan isteği reddetti: ${model.hostOpeningError ?? 'sebep bildirmedi'}',
+      HostOpeningFailure.noAnswer =>
+        'Ajan ${AppModel.hostOpeningBudget.inSeconds} saniye içinde yanıt vermedi. '
+            'Ajan çalışıyor mu, kontrol edip yeniden deneyin.',
+      HostOpeningFailure.none => '',
+    };
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      decoration: BoxDecoration(
+        color: FrekColors.warning.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: FrekColors.warning.withValues(alpha: 0.45)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.timer_off_outlined, size: 14, color: FrekColors.warning),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  'Erişim açılamadı',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Text(
+            detail,
+            style: const TextStyle(fontSize: 10.5, height: 1.35, color: FrekColors.textMuted),
+          ),
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              onPressed: model.agentReady ? model.startHosting : null,
+              icon: const Icon(Icons.refresh, size: 14),
+              label: const Text('Yeniden dene'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _CaptureLostBanner extends StatelessWidget {
   const _CaptureLostBanner({required this.model});
 
