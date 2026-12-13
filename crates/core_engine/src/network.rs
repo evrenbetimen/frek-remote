@@ -510,16 +510,28 @@ impl QuicHost {
                     // Only the viewer opens a control stream; anything else is a
                     // candidate that lost the peer's own race.
                     let control = timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await.ok()?.ok()?;
-                    Some((conn, control, endpoint))
+                    // Audio gets its own stream so the viewer can subscribe to it
+                    // independently; a peer that predates audio simply never reads it.
+                    let audio = match conn.open_bi().await {
+                        Ok((mut send, recv)) => {
+                            let _ = send.write_all(&0u32.to_le_bytes()).await;
+                            Some((send, recv))
+                        }
+                        Err(e) => {
+                            debug!(error = %e, "could not open audio stream");
+                            None
+                        }
+                    };
+                    Some((conn, control, audio, endpoint))
                 });
             }
         })
         .await
         .map_err(|_| NetworkError::Unreachable)??;
-        let (conn, control, endpoint) = picked;
+        let (conn, control, audio, endpoint) = picked;
         info!(remote = %conn.remote_address(), "quic connection accepted");
         self.punch_cancel.cancel();
-        Ok(spawn_pump(conn, control, endpoint))
+        Ok(spawn_pump(conn, control, audio, endpoint))
     }
 }
 
@@ -672,19 +684,37 @@ pub async fn connect_viewer(
     // Streams are only announced once data flows; send a zero-length marker so
     // the host's accept_bi() resolves immediately.
     send.write_all(&0u32.to_le_bytes()).await.map_err(|e| NetworkError::QuicConfig(e.to_string()))?;
-    Ok(spawn_pump(conn, (send, recv), endpoint))
+    // The host opens the audio stream when it can; a peer without audio (or with
+    // it disabled) never opens one, which is not an error.
+    let audio = timeout(STREAM_OPEN_WAIT, conn.accept_bi()).await.ok().and_then(|r| r.ok());
+    Ok(spawn_pump(conn, (send, recv), audio, endpoint))
 }
 
-fn spawn_pump(conn: Connection, control: (SendStream, RecvStream), endpoint: Endpoint) -> RawLink {
+fn spawn_pump(
+    conn: Connection,
+    control: (SendStream, RecvStream),
+    audio: Option<(SendStream, RecvStream)>,
+    endpoint: Endpoint,
+) -> RawLink {
     let cancel = CancellationToken::new();
     let (link, pump) = raw_link(LinkKind::Quic, cancel);
-    tokio::spawn(run_pump(conn, control, pump, endpoint));
+    tokio::spawn(run_pump(conn, control, audio, pump, endpoint));
     link
 }
 
-async fn run_pump(conn: Connection, control: (SendStream, RecvStream), pump: RawLinkPump, endpoint: Endpoint) {
-    let RawLinkPump { mut control_rx, mut video_rx, inbound_tx, stats_tx, cancel, done } = pump;
+async fn run_pump(
+    conn: Connection,
+    control: (SendStream, RecvStream),
+    audio: Option<(SendStream, RecvStream)>,
+    pump: RawLinkPump,
+    endpoint: Endpoint,
+) {
+    let RawLinkPump { mut control_rx, mut video_rx, mut audio_rx, inbound_tx, stats_tx, cancel, done } = pump;
     let (mut ctrl_send, mut ctrl_recv) = control;
+    let (mut audio_send, mut audio_recv) = match audio {
+        Some((send, recv)) => (Some(send), Some(recv)),
+        None => (None, None),
+    };
     let backlog = Arc::new(AtomicUsize::new(0));
     // Control outranks video when the congestion window is tight.
     if let Err(e) = ctrl_send.set_priority(10) {
@@ -698,6 +728,14 @@ async fn run_pump(conn: Connection, control: (SendStream, RecvStream), pump: Raw
                     let Some(rec) = rec else { return };
                     let len = rec.len() as u32;
                     if ctrl_send.write_all(&len.to_le_bytes()).await.is_err() || ctrl_send.write_all(&rec).await.is_err() {
+                        return;
+                    }
+                }
+                rec = audio_rx.recv(), if audio_send.is_some() => {
+                    let Some(rec) = rec else { return };
+                    let Some(send) = audio_send.as_mut() else { continue };
+                    let len = rec.len() as u32;
+                    if send.write_all(&len.to_le_bytes()).await.is_err() || send.write_all(&rec).await.is_err() {
                         return;
                     }
                 }
@@ -742,6 +780,34 @@ async fn run_pump(conn: Connection, control: (SendStream, RecvStream), pump: Raw
             }
             if inbound_tx.send((Channel::Control, rec)).await.is_err() {
                 return;
+            }
+        }
+    };
+
+    let audio_reader = async {
+        let Some(mut recv) = audio_recv.take() else {
+            futures_util::future::pending::<()>().await;
+            return;
+        };
+        let mut len_buf = [0u8; 4];
+        loop {
+            if recv.read_exact(&mut len_buf).await.is_err() {
+                return;
+            }
+            let len = u32::from_le_bytes(len_buf) as usize;
+            if len == 0 {
+                continue; // stream-open marker
+            }
+            if len > MAX_RECORD {
+                warn!(len, "oversized audio record; closing");
+                return;
+            }
+            let mut rec = vec![0u8; len];
+            if recv.read_exact(&mut rec).await.is_err() {
+                return;
+            }
+            if inbound_tx.try_send((Channel::Audio, rec)).is_err() {
+                debug!("inbound audio queue full; frame dropped");
             }
         }
     };
@@ -791,6 +857,7 @@ async fn run_pump(conn: Connection, control: (SendStream, RecvStream), pump: Raw
         _ = cancel.cancelled() => {}
         _ = writer => {}
         _ = control_reader => {}
+        _ = audio_reader => {}
         _ = video_reader => {}
         _ = stats => {}
         reason = conn.closed() => info!(%reason, "quic connection closed"),
