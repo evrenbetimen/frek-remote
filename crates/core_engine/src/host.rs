@@ -313,6 +313,8 @@ async fn stream_loop(
 
     let now = Instant::now();
     let mut controller = RateController::new(ctx.rate, now);
+    // Resolution is the last dial the rate controller cannot turn on its own.
+    let mut advisor = crate::quality::ScaleAdvisor::new();
     let initial = controller.current();
     let mut params = StreamParams::new(initial.bitrate_bps, initial.fps);
     let (frames_tx, mut frames_rx) = mpsc::channel(stream::OUTPUT_QUEUE);
@@ -546,10 +548,27 @@ async fn stream_loop(
                     params.bitrate_bps.store(d.bitrate_bps, Ordering::Relaxed);
                     params.fps.store(d.fps, Ordering::Relaxed);
                 }
+                let decision = controller.current();
+                let (native_w, native_h) = (
+                    params.native_width.load(Ordering::Relaxed),
+                    params.native_height.load(Ordering::Relaxed),
+                );
+                if native_w > 0 && native_h > 0
+                    && let Some(factor) =
+                        advisor.observe(decision.bitrate_bps, decision.fps, native_w, native_h, Instant::now())
+                {
+                    // A new size means a keyframe and a decoder restart; the
+                    // pipeline reports the new dimensions itself.
+                    info!(factor, native_w, native_h, bitrate = decision.bitrate_bps, "scaling capture for the link");
+                    params.scale.store(factor, Ordering::Relaxed);
+                    params.request_keyframe();
+                }
                 if ticks % 4 == 0 {
-                    let d = controller.current();
+                    let d = decision;
+                    let factor = params.scale.load(Ordering::Relaxed).max(1);
                     ctx.ui.event(UiEvent::Stats {
                         role: SessionRole::Host,
+                        scale_percent: Some(100 / factor),
                         bitrate_bps: d.bitrate_bps,
                         fps: d.fps,
                         rtt_ms: sample.rtt.as_millis() as u32,
