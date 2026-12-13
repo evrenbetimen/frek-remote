@@ -843,10 +843,10 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn idle_handshakes_do_not_block_the_viewer() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let host_socket = bind_udp(0).await.unwrap();
-        let port = host_socket.local_addr().unwrap().port();
+        let host_sockets = bind_udp(0).await.unwrap();
+        let port = host_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
         let cert = HostCertificate::generate().unwrap();
-        let host = QuicHost::new(host_socket, &cert, &[]).unwrap();
+        let host = QuicHost::new(host_sockets, &cert, &[]).unwrap();
         let host_addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
 
         let accept = tokio::spawn(async move { host.accept(Duration::from_secs(20)).await });
@@ -888,6 +888,60 @@ mod tests {
         drop(idle);
     }
 
+    /// The real shape: the host punches at the viewer's advertised candidates
+    /// while the viewer dials. Every other test passes an empty list here, so
+    /// this is the only one that exercises punching on both sides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_connects_while_both_sides_punch() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let Some(lan) = primary_local_ip(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))) else { return };
+
+        let host_sockets = bind_udp(0).await.unwrap();
+        let host_v4 = host_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
+        let viewer_sockets = bind_udp(0).await.unwrap();
+        let viewer_v4 = viewer_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
+
+        // What each side would advertise: the interface address per family.
+        let viewer_candidates: Vec<Candidate> = std::iter::once(Candidate {
+            addr: SocketAddr::new(lan, viewer_v4),
+            kind: CandidateKind::Host,
+        })
+        .chain(
+            viewer_sockets
+                .v6
+                .as_ref()
+                .and_then(|s| primary_local_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888))).map(|ip| SocketAddr::new(ip, s.local_addr().unwrap().port())))
+                .map(|addr| Candidate { addr, kind: CandidateKind::Host }),
+        )
+        .collect();
+        eprintln!("SPIKE viewer advertises {viewer_candidates:?}");
+
+        let cert = HostCertificate::generate().unwrap();
+        let host = QuicHost::new(host_sockets, &cert, &viewer_candidates).unwrap();
+        let mut host_candidates = vec![Candidate {
+            addr: SocketAddr::new(lan, host_v4),
+            kind: CandidateKind::Host,
+        }];
+        if let Some(v6) = host_v4.checked_add(0) {
+            let _ = v6;
+        }
+
+        let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
+        let link = timeout(
+            Duration::from_secs(8),
+            connect_viewer(viewer_sockets, &host_candidates, cert.sha256, Duration::from_secs(8)),
+        )
+        .await
+        .expect("punching connect timed out")
+        .expect("punching connect failed");
+        let mut host_link = accept.await.unwrap().expect("punching accept failed");
+
+        link.control_tx.send(vec![3, 1]).await.unwrap();
+        let (_, payload) = timeout(Duration::from_secs(5), host_link.inbound_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(payload, vec![3, 1]);
+        host_candidates.clear();
+    }
+
     /// A reachable STUN responder is queried even when the host has no default
     /// route to probe for a LAN address (isolated network segments).
     #[tokio::test]
@@ -915,9 +969,9 @@ mod tests {
 
     #[tokio::test]
     async fn gathers_a_local_candidate() {
-        let socket = bind_udp(0).await.unwrap();
-        let port = socket.local_addr().unwrap().port();
-        let gathered = gather_candidates(&socket, &[], &SystemRandom::new()).await;
+        let sockets = bind_udp(0).await.unwrap();
+        let port = sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
+        let gathered = gather_candidates(&sockets, &[], &SystemRandom::new()).await;
         assert!(!gathered.is_empty(), "at least the interface address must be advertised");
         for c in &gathered {
             assert_eq!(c.addr.port(), port, "candidates must reuse the bound port");
@@ -931,12 +985,11 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn quic_connects_with_several_candidates() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let host_socket = bind_udp(0).await.unwrap();
-        let port = host_socket.local_addr().unwrap().port();
+        let host_sockets = bind_udp(0).await.unwrap();
+        let port = host_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
         let cert = HostCertificate::generate().unwrap();
-        let host = QuicHost::new(host_socket, &cert, &[]).unwrap();
+        let host = QuicHost::new(host_sockets, &cert, &[]).unwrap();
 
-        let viewer_socket = bind_udp(0).await.unwrap();
         let targets = [
             // Nothing listens here: the dials before the real candidate must
             // not stop the session from coming up.
@@ -946,7 +999,7 @@ mod tests {
         let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
         let link = timeout(
             Duration::from_secs(8),
-            connect_viewer(viewer_socket, &targets, cert.sha256, Duration::from_secs(8)),
+            connect_viewer(bind_udp(0).await.unwrap(), &targets, cert.sha256, Duration::from_secs(8)),
         )
         .await
         .expect("multi-candidate connect timed out")
