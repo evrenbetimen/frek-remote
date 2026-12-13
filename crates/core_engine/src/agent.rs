@@ -242,6 +242,7 @@ impl Agent {
                     v.files.to(FileCommand::Cancel(id));
                 }
             }
+            UiCommand::CaptureProbe => self.probe_capture(),
             UiCommand::PermissionsCheck => self.report_permissions(),
             UiCommand::PermissionsRequest => {
                 capture::request_permission();
@@ -252,6 +253,45 @@ impl Agent {
             }
             UiCommand::Shutdown => {}
         }
+    }
+
+    /// Answers the shell's capture.probe without blocking the agent loop, and
+    /// always answers: the capture API can block for seconds on a permission
+    /// prompt, so the probe runs on a blocking thread with its own budget and a
+    /// timeout is reported as a reason rather than as silence.
+    fn probe_capture(&self) {
+        let ui = self.ui.clone();
+        let backend = self.cfg.capture;
+        let display = self.host.as_ref().and_then(|h| *h.display.borrow());
+        tokio::spawn(async move {
+            let probe = tokio::task::spawn_blocking(move || crate::capture::probe::probe(backend, display));
+            let answer = tokio::time::timeout(
+                crate::capture::probe::PROBE_BUDGET + std::time::Duration::from_millis(500),
+                probe,
+            )
+            .await;
+            let event = match answer {
+                Ok(Ok(crate::capture::probe::ProbeOutcome::Ok { width, height })) => {
+                    UiEvent::CaptureProbe { ok: true, width: Some(width), height: Some(height), reason: None }
+                }
+                Ok(Ok(crate::capture::probe::ProbeOutcome::Failed { reason })) => {
+                    UiEvent::CaptureProbe { ok: false, width: None, height: None, reason: Some(reason) }
+                }
+                Ok(Err(e)) => UiEvent::CaptureProbe {
+                    ok: false,
+                    width: None,
+                    height: None,
+                    reason: Some(format!("probe task failed: {e}")),
+                },
+                Err(_) => UiEvent::CaptureProbe {
+                    ok: false,
+                    width: None,
+                    height: None,
+                    reason: Some("capture did not answer within its budget".to_string()),
+                },
+            };
+            ui.event(event);
+        });
     }
 
     fn report_permissions(&self) {

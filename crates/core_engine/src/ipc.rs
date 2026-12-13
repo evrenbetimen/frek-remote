@@ -84,6 +84,11 @@ pub enum UiCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         role: Option<SessionRole>,
     },
+    /// Prove capture works right now: open the backend and grab one frame.
+    /// Answered within a few seconds with either a size or the capture layer's
+    /// own error text, so the shell can show a real diagnostic.
+    #[serde(rename = "capture.probe")]
+    CaptureProbe,
     #[serde(rename = "permissions.check")]
     PermissionsCheck,
     #[serde(rename = "permissions.request")]
@@ -242,6 +247,18 @@ pub enum UiEvent {
     #[serde(rename = "input.available")]
     InputAvailable {
         available: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// Answer to [`UiCommand::CaptureProbe`]: `ok` with the frame size, or the
+    /// capture layer's own words when it failed.
+    #[serde(rename = "capture.probe")]
+    CaptureProbe {
+        ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -438,6 +455,35 @@ mod tests {
 
     /// The shell may cancel without saying which role owns the transfer (the
     /// pre-existing shape), or name it to keep ids from two roles apart.
+    /// The shell's two shapes for the capture diagnostic: a working backend
+    /// answers with a size, a broken one with the capture layer's own words.
+    #[test]
+    fn capture_probe_shapes_match_the_shells_contract() {
+        let command: UiCommand = serde_json::from_str(r#"{"type":"capture.probe"}"#).unwrap();
+        assert!(matches!(command, UiCommand::CaptureProbe));
+
+        let ok = serde_json::to_string(&UiEvent::CaptureProbe {
+            ok: true,
+            width: Some(1920),
+            height: Some(1080),
+            reason: None,
+        })
+        .unwrap();
+        assert_eq!(ok, r#"{"type":"capture.probe","ok":true,"width":1920,"height":1080}"#);
+
+        let denied = serde_json::to_string(&UiEvent::CaptureProbe {
+            ok: false,
+            width: None,
+            height: None,
+            reason: Some("screen capture permission denied: display image unavailable".into()),
+        })
+        .unwrap();
+        assert_eq!(
+            denied,
+            r#"{"type":"capture.probe","ok":false,"reason":"screen capture permission denied: display image unavailable"}"#
+        );
+    }
+
     #[test]
     fn file_cancel_accepts_an_optional_role() {
         let without: UiCommand = serde_json::from_str(r#"{"type":"file.cancel","id":7}"#).unwrap();
