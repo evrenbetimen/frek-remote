@@ -226,4 +226,86 @@ void main() {
     // Asking again clears the banner instead of leaving a stale accusation.
     expect(find.text('Ekran Kaydı izni geri alınmış görünüyor'), findsNothing);
   });
+
+  testWidgets('the structured capture error wins over the session-end string', (tester) async {
+    await pumpShell(tester);
+    transport.emit(const PermissionsEvent(screen: true, input: true));
+    transport.emit(const HostReadyEvent(deviceId: '123456789', password: 'ABCD2345'));
+    await tester.pumpAndSettle();
+
+    const fromString = 'capture: screen capture permission denied: display image unavailable '
+        '(permission revoked?)';
+    transport.emit(
+      const SessionEvent(
+        role: SessionRole.host,
+        state: SessionState.ended,
+        reason: fromString,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Ekran Kaydı çalışmıyor · $fromString'), findsOneWidget);
+
+    // The core's own error is the better word for the same loss.
+    const fromEvent = 'screen capture permission denied: Screen Recording is off';
+    transport.emit(const ErrorEvent(code: 'capture_permission', message: fromEvent));
+    await tester.pumpAndSettle();
+    expect(find.text('Ekran Kaydı çalışmıyor · $fromEvent'), findsOneWidget);
+    expect(find.text('Ekran Kaydı çalışmıyor · $fromString'), findsNothing);
+    expect(find.textContaining('kaynak: ajan hatası capture_permission'), findsOneWidget);
+
+    // A later string must not overwrite the event's reason.
+    const later = 'capture: screen capture permission denied: something else entirely';
+    transport.emit(
+      const SessionEvent(
+        role: SessionRole.host,
+        state: SessionState.ended,
+        reason: later,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Ekran Kaydı çalışmıyor · $fromEvent'), findsOneWidget);
+    // The session log still records what the agent said; only one capture-loss
+    // line exists, and it is the event's.
+    expect(find.text('Ekran Kaydı izni geri alınmış görünüyor'), findsOneWidget);
+  });
+
+  test('the capture loss records where its reason came from', () async {
+    await model.initialize();
+    const fromString = 'capture: screen capture permission denied: display image unavailable '
+        '(permission revoked?)';
+    const fromEvent = 'screen capture permission denied: Screen Recording is off';
+
+    transport.emit(
+      const SessionEvent(
+        role: SessionRole.host,
+        state: SessionState.ended,
+        reason: fromString,
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(model.capturePermissionLost, isTrue);
+    expect(model.captureLossSource, CaptureLossSource.reason);
+    expect(model.captureProbeReason, fromString);
+    expect(model.activity.any((a) => a.text.contains('kaynak: oturum bitiş nedeni')), isTrue);
+
+    transport.emit(const ErrorEvent(code: 'capture_permission', message: fromEvent));
+    await Future<void>.delayed(Duration.zero);
+    expect(model.captureLossSource, CaptureLossSource.event);
+    expect(model.captureProbeReason, fromEvent);
+    expect(model.activity.any((a) => a.text.contains('kaynak: ajan hatası capture_permission')), isTrue);
+
+    // A later string for the same loss never replaces the event's reason.
+    transport.emit(
+      const SessionEvent(
+        role: SessionRole.host,
+        state: SessionState.ended,
+        reason: 'capture: screen capture permission denied: later attempt',
+      ),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(model.captureProbeReason, fromEvent);
+    expect(model.captureLossSource, CaptureLossSource.event);
+    // No third capture-loss line: the late string was folded into the event's.
+    expect(model.activity.where((a) => a.text.contains('kaynak: oturum bitiş nedeni')).length, 1);
+  });
 }

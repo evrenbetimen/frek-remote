@@ -24,6 +24,11 @@ enum HostPhase { off, opening, live }
 /// then says capture can only be proven by a real viewer.
 enum CaptureProbe { idle, running, ok, captureBlocked, inputBlocked, unsupported }
 
+/// Which signal said the capture permission was lost. The structured
+/// `error{code:"capture_permission"}` event is the core's own word and wins over
+/// the session-end reason string, which is all an older core sends.
+enum CaptureLossSource { event, reason }
+
 enum ActivityKind { info, good, warn, error }
 
 class HostInfo {
@@ -324,6 +329,7 @@ class AppModel extends ChangeNotifier {
   int _captureProbeHeight = 0;
   Timer? _captureProbeTimer;
   bool _capturePermissionLost = false;
+  CaptureLossSource? _captureLossSource;
 
   AgentTransportState get agentState => _agentState;
   bool get agentReady => _agentState == AgentTransportState.running;
@@ -416,6 +422,10 @@ class AppModel extends ChangeNotifier {
   /// True when a host session ended because screen capture stopped working —
   /// the usual cause is a permission that was taken back after it was granted.
   bool get capturePermissionLost => _capturePermissionLost;
+
+  /// Where [capturePermissionLost]'s reason came from; the activity log names it
+  /// so a later debugger knows whether the event or the string produced it.
+  CaptureLossSource? get captureLossSource => _captureLossSource;
 
   LinkStats get linkStats => _linkStats;
   StreamStats get stream => _stream;
@@ -568,6 +578,7 @@ class AppModel extends ChangeNotifier {
   Future<void> startHosting() async {
     if (!agentReady) return;
     _capturePermissionLost = false;
+    _captureLossSource = null;
     _hostPhase = HostPhase.opening;
     _note('Erişim açılıyor…', ActivityKind.info);
     _send(UiCommand.hostStart(allowControl: _allowControl));
@@ -1003,6 +1014,7 @@ class AppModel extends ChangeNotifier {
         _errors.insert(0, AppError(_clock(), code, message));
         if (_errors.length > 20) _errors.removeLast();
         _note('Hata [$code] $message', ActivityKind.error);
+        if (code == 'capture_permission') _markCaptureLost(message, CaptureLossSource.event);
         if (code == 'invalid_device_id' || code == 'invalid_password') {
           _viewerSession = _viewerSession?.copyWith(state: SessionState.ended, reason: message);
         }
@@ -1066,11 +1078,7 @@ class AppModel extends ChangeNotifier {
           ActivityKind.warn,
         );
         if (role == SessionRole.host && reason != null && _isCapturePermissionLoss(reason)) {
-          // The session did not "just end": capture stopped working, which is
-          // almost always a permission taken back outside the app.
-          _capturePermissionLost = true;
-          _captureProbe = CaptureProbe.captureBlocked;
-          _captureProbeReason = reason;
+          _markCaptureLost(reason, CaptureLossSource.reason);
         }
         // Link and stream counters belong to the viewer session.
         if (role == SessionRole.viewer) {
@@ -1434,6 +1442,27 @@ class AppModel extends ChangeNotifier {
   void _report() {
     _send(UiCommand.viewerReport(framesDropped: _unreportedDrops, decodeQueue: 0));
     _unreportedDrops = 0;
+  }
+
+  /// The session did not "just end": capture stopped working, which is almost
+  /// always a permission taken back outside the app. The core's structured
+  /// `capture_permission` error wins over the session-end string; a later
+  /// string never replaces an event's reason.
+  void _markCaptureLost(String reason, CaptureLossSource source) {
+    if (source == CaptureLossSource.reason && _captureLossSource == CaptureLossSource.event) {
+      _capturePermissionLost = true;
+      _captureProbe = CaptureProbe.captureBlocked;
+      return;
+    }
+    _capturePermissionLost = true;
+    _captureLossSource = source;
+    _captureProbe = CaptureProbe.captureBlocked;
+    _captureProbeReason = reason;
+    _note(
+      'Ekran Kaydı izni geri alınmış görünüyor · '
+      '${source == CaptureLossSource.event ? 'kaynak: ajan hatası capture_permission' : 'kaynak: oturum bitiş nedeni'}',
+      ActivityKind.error,
+    );
   }
 
   /// The core's capture error, as it reaches the shell in a session end reason
