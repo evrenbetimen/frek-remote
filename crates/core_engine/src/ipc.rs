@@ -134,6 +134,14 @@ pub enum UiEvent {
     },
     #[serde(rename = "control")]
     Control { allowed: bool },
+    /// Whether audio is flowing, and why not when it is not. Sent once per
+    /// session so the UI never has to guess.
+    #[serde(rename = "audio")]
+    Audio {
+        enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     #[serde(rename = "stats")]
     Stats {
         role: SessionRole,

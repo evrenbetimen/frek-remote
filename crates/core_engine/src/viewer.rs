@@ -9,13 +9,14 @@ use remoti_proto::encode_binary;
 use remoti_proto::input::InputEvent;
 use remoti_proto::peer::{Answer, Capabilities, PeerSignal, VideoCodec};
 use remoti_proto::signaling::{ClientMessage, DeviceId, SessionId};
-use remoti_proto::wire::WireMessage;
+use remoti_proto::wire::{AudioFrame, WireMessage};
 use ring::rand::{SecureRandom as _, SystemRandom};
 use tokio::sync::mpsc;
 use tokio::time::{interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audio;
 use crate::handshake::{HandshakeError, ViewerHandshake};
 use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink, VideoPacket, webcodecs_codec};
 use crate::network;
@@ -53,6 +54,8 @@ pub struct ViewerContext {
     pub force_relay: bool,
     /// Codecs the UI can decode, offered to the host.
     pub codecs: Vec<VideoCodec>,
+    /// Play audio the host sends. Off by default.
+    pub audio: bool,
     pub cancel: CancellationToken,
 }
 
@@ -301,6 +304,7 @@ async fn stream_loop(
     let mut ping = interval(Duration::from_secs(1));
     let mut reports = interval(Duration::from_millis(500));
     let mut nonce = 0u64;
+    let audio_tx = if ctx.audio { spawn_audio_player(ctx.ui.clone(), ctx.cancel.clone()) } else { None };
     let mut bytes_window = 0u64;
     let mut frames_window = 0u32;
     let mut window_start = Instant::now();
@@ -326,6 +330,13 @@ async fn stream_loop(
                 };
                 last_rx = Instant::now();
                 match msg {
+                    WireMessage::AudioFrame(f) => {
+                        // Dropped rather than queued when the player is behind:
+                        // late audio is worse than silence.
+                        if let Some(tx) = &audio_tx {
+                            let _ = tx.try_send(f);
+                        }
+                    }
                     WireMessage::VideoFrame(f) => {
                         // Frames on independent streams can arrive out of order.
                         // H.264 P-frames depend on their predecessor, so a late or
@@ -439,4 +450,63 @@ async fn stream_loop(
     }
     link.shutdown().await;
     end
+}
+
+/// Decodes incoming audio and writes it to the default output device on a
+/// 20 ms clock. Returns the channel the receive loop feeds.
+fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sender<AudioFrame>> {
+    let playback = match crate::audio::device::playback(audio::AUDIO_CHANNELS) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!(error = %e, "audio playback unavailable");
+            ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+            return None;
+        }
+    };
+    let mut player = match audio::Player::new(audio::AUDIO_CHANNELS, 3, 8) {
+        Ok(p) => p,
+        Err(e) => {
+            ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+            return None;
+        }
+    };
+
+    let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
+    ui.event(UiEvent::Audio { enabled: true, reason: None });
+    tokio::spawn(async move {
+        let start = Instant::now();
+        // Host clock minus local clock, fixed at the first packet so playout
+        // follows the sender's timeline rather than the arrival pattern.
+        let mut offset: Option<i64> = None;
+        let mut tick = interval(Duration::from_millis(audio::FRAME_MS as u64));
+        let mut out = Vec::new();
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => return,
+                frame = rx.recv() => {
+                    let Some(frame) = frame else { return };
+                    let local_us = start.elapsed().as_micros() as i64;
+                    let offset = *offset.get_or_insert(local_us - frame.pts_us as i64);
+                    let _ = offset;
+                    if let Err(e) = player.push_packet(frame.pts_us, frame.data.as_slice()) {
+                        debug!(error = %e, "audio decode failed");
+                    }
+                }
+                _ = tick.tick() => {
+                    let local_us = start.elapsed().as_micros() as i64;
+                    let now_host = (local_us - offset.unwrap_or(0)).max(0) as u64;
+                    match player.tick(now_host, &mut out) {
+                        Ok(audio::Playout::Idle) => {}
+                        Ok(_) => {
+                            if let Err(e) = playback.write(&out) {
+                                debug!(error = %e, "audio write failed");
+                            }
+                        }
+                        Err(e) => debug!(error = %e, "audio playout failed"),
+                    }
+                }
+            }
+        }
+    });
+    Some(tx)
 }
