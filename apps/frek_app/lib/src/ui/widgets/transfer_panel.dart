@@ -3,12 +3,17 @@
 ///
 /// Everything it prints comes from the core's `file` events: a percentage is
 /// bytes/total from the core, a speed is the ratio between two of its byte
-/// counts, and a refusal is the receiver's own reason. The panel never takes
-/// keyboard focus, so using it does not cost the stage its input path.
+/// counts, and a refusal is the receiver's own reason.
+///
+/// The keyboard stays on the stage by default; `Ctrl+Alt+K` (or Tab, when the
+/// remote is not taking input) moves it here, Escape gives it back. While the
+/// keyboard is on the panel the stage says so and nothing is forwarded as
+/// remote key input.
 library;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../agent/protocol.dart';
 import '../../state/app_model.dart';
@@ -16,8 +21,55 @@ import '../app_scope.dart';
 import '../theme.dart';
 import 'common.dart';
 
-class TransferPanel extends StatelessWidget {
+class TransferPanel extends StatefulWidget {
   const TransferPanel({super.key});
+
+  @override
+  State<TransferPanel> createState() => _TransferPanelState();
+}
+
+class _TransferPanelState extends State<TransferPanel> {
+  final FocusNode _focus = FocusNode(debugLabel: 'frek-transfer-panel');
+  StageKeyboard? _keyboard;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _keyboard = StageKeyboardScope.maybeOf(context);
+    if (_keyboard != null) _keyboard!.focusPanel = _takeKeyboard;
+  }
+
+  @override
+  void dispose() {
+    if (_keyboard?.focusPanel == _takeKeyboard) _keyboard?.focusPanel = null;
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _takeKeyboard() {
+    _focus.requestFocus();
+    AppScope.of(context).setKeyboardOnStage(false);
+  }
+
+  /// Escape hands the keyboard back to the stage, where keys reach the remote.
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is KeyDownEvent && event.logicalKey == LogicalKeyboardKey.escape) {
+      _keyboard?.toStage();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Future<void> _pickAndSend(BuildContext context, AppModel model) async {
+    final file = await openFile(confirmButtonText: 'Gönder');
+    if (file == null) return;
+    final problem = model.sendFile(file.path);
+    if (problem != null && context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(problem), duration: const Duration(seconds: 3)));
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -32,9 +84,9 @@ class TransferPanel extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: FrekColors.line.withValues(alpha: 0.5)),
       ),
-      // Nothing here is a keyboard target: the stage keeps the input path.
       child: Focus(
-        descendantsAreFocusable: false,
+        focusNode: _focus,
+        onKeyEvent: _onKey,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -98,17 +150,6 @@ class TransferPanel extends StatelessWidget {
         ),
       ),
     );
-  }
-
-  Future<void> _pickAndSend(BuildContext context, AppModel model) async {
-    final file = await openFile(confirmButtonText: 'Gönder');
-    if (file == null) return;
-    final problem = model.sendFile(file.path);
-    if (problem != null && context.mounted) {
-      ScaffoldMessenger.of(context)
-        ..hideCurrentSnackBar()
-        ..showSnackBar(SnackBar(content: Text(problem), duration: const Duration(seconds: 3)));
-    }
   }
 }
 

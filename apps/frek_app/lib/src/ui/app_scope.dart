@@ -16,3 +16,37 @@ class AppScope extends InheritedNotifier<AppModel> {
     return scope!.notifier!;
   }
 }
+
+/// Hands the keyboard between the stage and the panel chrome.
+///
+/// The stage owns the keyboard by default, which is what makes typing go to the
+/// remote. Moving it to the panels is an explicit act, so it goes through this
+/// one object instead of each panel reaching into another's focus nodes.
+class StageKeyboard {
+  /// Registered by the stage; moves focus where typing becomes text for the
+  /// remote again.
+  void Function()? focusStage;
+
+  /// Registered by the transfer panel; moves focus into its controls.
+  void Function()? focusPanel;
+
+  bool get hasStage => focusStage != null;
+
+  bool get hasPanel => focusPanel != null;
+
+  void toStage() => focusStage?.call();
+
+  void toPanel() => focusPanel?.call();
+}
+
+class StageKeyboardScope extends InheritedWidget {
+  const StageKeyboardScope({required this.keyboard, required super.child, super.key});
+
+  final StageKeyboard keyboard;
+
+  static StageKeyboard? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<StageKeyboardScope>()?.keyboard;
+
+  @override
+  bool updateShouldNotify(StageKeyboardScope oldWidget) => keyboard != oldWidget.keyboard;
+}
