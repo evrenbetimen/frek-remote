@@ -86,6 +86,10 @@ const AUDIO_STREAM_WAIT: Duration = Duration::from_secs(10);
 /// with a zero length marker, so the two are distinguishable without relying on
 /// the order the peer happened to open them in.
 const AUDIO_STREAM_TAG: u8 = 0xA0;
+/// Tag on the first byte of a stream carrying one file transfer. Tagged like
+/// audio rather than inferred, because the pump must route it without guessing
+/// and a peer that predates files ignores it instead of misreading it as video.
+const FILE_STREAM_TAG: u8 = 0xB0;
 /// Delay before the viewer opens the audio stream, so it can never race the
 /// control stream or key confirmation.
 const AUDIO_OPEN_DELAY: Duration = Duration::from_secs(1);
@@ -783,6 +787,13 @@ async fn accept_viewer_streams(
             audio = Some((send, recv));
             continue;
         }
+        if tag[0] == FILE_STREAM_TAG {
+            // Files cannot be offered before key confirmation, so a stream here
+            // is either a very early offer or a peer probing: drop it and keep
+            // looking for the control stream rather than failing the session.
+            debug!("file stream offered during connect; ignored");
+            continue;
+        }
         // The control stream's first byte is already part of its zero marker.
         let mut rest = [0u8; 3];
         if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut rest)).await, Ok(Ok(()))) {
@@ -793,12 +804,77 @@ async fn accept_viewer_streams(
     None
 }
 
+/// Routes every stream the peer opens after the session is up by its first
+/// byte: audio to the audio link, files to the session's file transfers.
+/// Anything else was already accepted on the connect path (the control stream)
+/// or is garbage, and is dropped.
+async fn run_stream_router(
+    conn: Connection,
+    audio: mpsc::Sender<crate::transport::FileStream>,
+    files: mpsc::Sender<crate::transport::FileStream>,
+) {
+    loop {
+        let Ok((send, mut recv)) = conn.accept_bi().await else { return };
+        let audio = audio.clone();
+        let files = files.clone();
+        tokio::spawn(async move {
+            let mut tag = [0u8; 1];
+            // Bounded for the same reason as on the connect path: a peer that
+            // opens a stream and stalls must not pin this task.
+            if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut tag)).await, Ok(Ok(()))) {
+                return;
+            }
+            let target = match tag[0] {
+                AUDIO_STREAM_TAG => audio,
+                FILE_STREAM_TAG => files,
+                other => {
+                    debug!(tag = other, "unroutable stream; dropped");
+                    return;
+                }
+            };
+            // Both audio and files open with the same four-byte marker, so the
+            // record readers behind them start on a record boundary.
+            let mut marker = [0u8; 4];
+            if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut marker)).await, Ok(Ok(()))) {
+                return;
+            }
+            let _ = target.send((send, recv)).await;
+        });
+    }
+}
+
+/// Answers the session's requests for a fresh file stream. Requests arrive from
+/// a task that is already holding the file open, so a refusal here is reported
+/// to the user rather than retried.
+async fn run_file_opener(conn: Connection, mut requests: mpsc::Receiver<crate::transport::FileOpenRequest>) {
+    while let Some(reply) = requests.recv().await {
+        let streams = match timeout(STREAM_OPEN_WAIT, conn.open_bi()).await {
+            Ok(Ok((mut send, recv))) => {
+                let tagged = send.write_all(&[FILE_STREAM_TAG]).await.is_ok()
+                    && send.write_all(&0u32.to_le_bytes()).await.is_ok();
+                if tagged { Some((send, recv)) } else { None }
+            }
+            Ok(Err(e)) => {
+                debug!(error = %e, "could not open a file stream");
+                None
+            }
+            Err(_) => {
+                debug!("file stream open timed out");
+                None
+            }
+        };
+        // The requester may have given up (session ended, user cancelled).
+        let _ = reply.send(streams);
+    }
+}
+
 /// Carries audio records once the stream exists. On the host the stream comes
 /// from the viewer, so it is accepted here in the background: the connect path
 /// must never wait on audio, and a peer without audio simply times out.
 async fn run_audio_io(
     link: AudioLink,
     conn: Connection,
+    mut accepted: mpsc::Receiver<crate::transport::FileStream>,
     mut audio_rx: mpsc::Receiver<Vec<u8>>,
     inbound_tx: mpsc::Sender<(Channel, Vec<u8>)>,
 ) {
@@ -819,8 +895,9 @@ async fn run_audio_io(
                 }
             }
         }
-        AudioLink::Accept => match timeout(AUDIO_STREAM_WAIT, conn.accept_bi()).await {
-            Ok(Ok(streams)) => streams,
+        // The stream arrived from the router, which already read its tag.
+        AudioLink::Accept => match timeout(AUDIO_STREAM_WAIT, accepted.recv()).await {
+            Ok(Some(streams)) => streams,
             _ => return,
         },
     };
@@ -876,9 +953,25 @@ async fn run_pump(
     pump: RawLinkPump,
     endpoint: Endpoint,
 ) {
-    let RawLinkPump { mut control_rx, mut video_rx, audio_rx, inbound_tx, stats_tx, cancel, done } = pump;
+    let RawLinkPump {
+        mut control_rx,
+        mut video_rx,
+        audio_rx,
+        file_open_rx,
+        file_in_tx,
+        inbound_tx,
+        stats_tx,
+        cancel,
+        done,
+    } = pump;
     let (mut ctrl_send, mut ctrl_recv) = control;
-    tokio::spawn(run_audio_io(audio, conn.clone(), audio_rx, inbound_tx.clone()));
+    // One accept loop owns every stream the peer opens after the session is up,
+    // so a file stream can never be answered by whoever happens to be waiting
+    // for audio.
+    let (audio_accept_tx, audio_accept_rx) = mpsc::channel::<crate::transport::FileStream>(1);
+    tokio::spawn(run_stream_router(conn.clone(), audio_accept_tx, file_in_tx));
+    tokio::spawn(run_audio_io(audio, conn.clone(), audio_accept_rx, audio_rx, inbound_tx.clone()));
+    let file_opener = run_file_opener(conn.clone(), file_open_rx);
     let backlog = Arc::new(AtomicUsize::new(0));
     // Control outranks video when the congestion window is tight.
     if let Err(e) = ctrl_send.set_priority(10) {
@@ -987,6 +1080,7 @@ async fn run_pump(
         _ = control_reader => {}
         _ = video_reader => {}
         _ = stats => {}
+        _ = file_opener => {}
         reason = conn.closed() => info!(%reason, "quic connection closed"),
     }
     // Flush control records queued before the close (Bye, input releases)
