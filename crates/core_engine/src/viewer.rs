@@ -31,6 +31,11 @@ const RELAY_WAIT: Duration = Duration::from_secs(12);
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
 const MAX_RETRIES: u32 = 6;
 const PEER_SILENCE: Duration = Duration::from_secs(10);
+/// How long direct QUIC gets before the relay is offered instead. A good
+/// network completes the dial and handshake well inside this; a network where
+/// direct cannot work no longer costs the user the full session window.
+const DIRECT_PHASE: Duration = Duration::from_secs(3);
+
 const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 
 #[derive(Debug)]
@@ -225,15 +230,31 @@ async fn attempt(
         let mut cert = [0u8; 32];
         cert.copy_from_slice(answer.cert_sha256.as_slice());
 
-        let direct = if ctx.force_relay {
+        // Direct gets a bounded phase. A network where direct cannot work used
+        // to spend the whole window before the relay was even considered, so
+        // the viewer sat on a spinner; handing over early shows a picture
+        // sooner and costs a working direct path nothing.
+        let direct_budget = if ctx.force_relay { Duration::ZERO } else { DIRECT_PHASE.min(QUIC_WAIT) };
+        let direct_started = Instant::now();
+        let direct = if direct_budget.is_zero() {
             Err(network::NetworkError::Unreachable)
         } else {
-            network::connect_viewer(sockets, &answer.candidates, cert, QUIC_WAIT).await
+            network::connect_viewer(sockets, &answer.candidates, cert, direct_budget).await
         };
+        let direct_ms = direct_started.elapsed().as_millis() as u64;
+        let relay_started = Instant::now();
         let raw = match direct {
-            Ok(link) => link,
+            Ok(link) => {
+                info!(path = "direct", direct_ms, "transport chosen");
+                link
+            }
             Err(e) => {
-                info!(error = %e, "direct QUIC failed; requesting relay (TCP fallback)");
+                info!(
+                    error = %e,
+                    path = "relay",
+                    direct_ms,
+                    "direct QUIC did not come up within its phase; requesting the relay"
+                );
                 ctx.signaling
                     .send(ClientMessage::AllocateRelay { session_id: session.clone(), peer: ctx.host_id.clone() })
                     .await
@@ -253,7 +274,14 @@ async fn attempt(
                 })
                 .await
                 .map_err(|_| AttemptError::Unreachable)??;
-                relay::connect(&url, &token, RELAY_WAIT).await?
+                let link = relay::connect(&url, &token, RELAY_WAIT).await?;
+                info!(
+                    path = "relay",
+                    direct_ms,
+                    relay_ms = relay_started.elapsed().as_millis() as u64,
+                    "transport chosen"
+                );
+                link
             }
         };
 
