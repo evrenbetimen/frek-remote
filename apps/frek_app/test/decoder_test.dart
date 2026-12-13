@@ -1,0 +1,190 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:frek_app/src/agent/frames.dart';
+import 'package:frek_app/src/agent/protocol.dart';
+import 'package:frek_app/src/agent/transport.dart';
+import 'package:frek_app/src/agent/video_decoder.dart';
+import 'package:frek_app/src/state/app_model.dart';
+import 'package:frek_app/src/state/settings.dart';
+
+class FakeTransport implements AgentTransport {
+  final StreamController<UiEvent> eventsCtrl = StreamController<UiEvent>.broadcast();
+  final StreamController<VideoFrame> videoCtrl = StreamController<VideoFrame>.broadcast();
+  final StreamController<String> logsCtrl = StreamController<String>.broadcast();
+  final StreamController<AgentTransportState> statesCtrl =
+      StreamController<AgentTransportState>.broadcast();
+  final List<Map<String, Object?>> sent = <Map<String, Object?>>[];
+
+  void emit(UiEvent event) => eventsCtrl.add(event);
+
+  void pushVideo(VideoFrame frame) => videoCtrl.add(frame);
+
+  @override
+  Stream<UiEvent> get events => eventsCtrl.stream;
+
+  @override
+  Stream<VideoFrame> get video => videoCtrl.stream;
+
+  @override
+  Stream<String> get logs => logsCtrl.stream;
+
+  @override
+  Stream<AgentTransportState> get states => statesCtrl.stream;
+
+  @override
+  AgentTransportState get currentState => AgentTransportState.running;
+
+  @override
+  Future<void> start() async => statesCtrl.add(AgentTransportState.running);
+
+  @override
+  void send(Map<String, Object?> command) => sent.add(command);
+
+  @override
+  Future<void> close() async {}
+}
+
+/// A decoder that records what it was handed and can be failed on demand.
+class FakeDecoder implements VideoDecoder {
+  FakeDecoder({this.texture = 7});
+
+  final int? texture;
+  final StreamController<DecoderFrameReport> framesCtrl =
+      StreamController<DecoderFrameReport>.broadcast();
+  final StreamController<String> errorsCtrl = StreamController<String>.broadcast();
+  final List<VideoFrame> pushed = <VideoFrame>[];
+  bool disposed = false;
+  int corruptCalls = 0;
+
+  @override
+  int? get textureId => texture;
+
+  @override
+  Stream<DecoderFrameReport> get frames => framesCtrl.stream;
+
+  @override
+  Stream<String> get errors => errorsCtrl.stream;
+
+  @override
+  Future<void> push(VideoFrame frame) async {
+    pushed.add(frame);
+  }
+
+  @override
+  Future<void> corruptNextFrame() async => corruptCalls++;
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+    await framesCtrl.close();
+    await errorsCtrl.close();
+  }
+}
+
+VideoFrame frame({bool keyframe = true, int bytes = 900}) => VideoFrame(
+  ptsUs: 1000,
+  seq: 1,
+  keyframe: keyframe,
+  codec: 2,
+  data: Uint8List(bytes),
+);
+
+void main() {
+  late Directory dir;
+  late FakeTransport transport;
+  late AppModel model;
+  FakeDecoder? decoder;
+
+  setUp(() async {
+    dir = Directory.systemTemp.createTempSync('frek-decode');
+    transport = FakeTransport();
+    decoder = FakeDecoder();
+    model = AppModel(
+      transportFactory: (_) => transport,
+      settings: SettingsStore(file: File('${dir.path}/settings.json')),
+      peers: RecentPeersStore(file: File('${dir.path}/peers.json')),
+      decoderFactory: ({required codec, required width, required height}) async => decoder,
+    );
+    await model.initialize();
+    model.connect(deviceId: '123456789', password: 'ABCD2345');
+    transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+    await Future<void>.delayed(Duration.zero);
+  });
+
+  tearDown(() async {
+    model.dispose();
+    try {
+      if (dir.existsSync()) dir.deleteSync(recursive: true);
+    } on FileSystemException {
+      // Late history write; harmless.
+    }
+  });
+
+  test('video.config builds a decoder and exposes its texture', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1920, height: 1080, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(model.videoTextureId, 7);
+    expect(model.decodedWidth, 1920);
+    expect(model.decodedHeight, 1080);
+  });
+
+  test('access units reach the decoder, and its progress is the painted count', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1280, height: 720, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+
+    transport.pushVideo(frame());
+    await Future<void>.delayed(Duration.zero);
+    expect(decoder!.pushed, hasLength(1));
+
+    decoder!.framesCtrl.add(const DecoderFrameReport(frames: 42, width: 1920, height: 1080));
+    await Future<void>.delayed(Duration.zero);
+    expect(model.decodedFrames, 42);
+    expect(model.decodedWidth, 1920);
+  });
+
+  test('a decode error asks the agent for a keyframe, throttled', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1280, height: 720, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    transport.sent.clear();
+
+    decoder!.errorsCtrl.add('VideoToolbox decode status -12909');
+    decoder!.errorsCtrl.add('second failure inside the throttle window');
+    await Future<void>.delayed(Duration.zero);
+
+    expect(
+      transport.sent.where((c) => c['type'] == 'viewer.requestKeyframe'),
+      hasLength(1),
+    );
+  });
+
+  test('the debug hook reaches the decoder', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1280, height: 720, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    await model.debugCorruptNextFrame();
+    expect(decoder!.corruptCalls, 1);
+  });
+
+  test('ending the session disposes the decoder and drops the texture', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1280, height: 720, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(model.videoTextureId, 7);
+
+    transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.ended));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(decoder!.disposed, isTrue);
+    expect(model.videoTextureId, isNull);
+  });
+}

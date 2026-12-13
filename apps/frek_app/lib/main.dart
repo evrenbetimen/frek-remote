@@ -9,6 +9,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'src/agent/platform_video_decoder.dart';
 import 'src/agent/transport.dart';
 import 'src/launch_options.dart';
 import 'src/state/settings.dart';
@@ -34,6 +35,7 @@ void main(List<String> argv) {
       settings: SettingsStore.forPlatform(),
       peers: RecentPeersStore.forPlatform(),
       transportFactory: (agentArgs) => StdioAgentTransport(binary: binary, baseArgs: agentArgs),
+      decoderFactory: PlatformVideoDecoder.create,
     ),
   );
 }

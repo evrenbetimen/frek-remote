@@ -1,0 +1,22 @@
+PODS:
+  - FlutterMacOS (1.0.0)
+  - frek_video (0.1.0):
+    - FlutterMacOS
+
+DEPENDENCIES:
+  - FlutterMacOS (from `Flutter/ephemeral`)
+  - frek_video (from `Flutter/ephemeral/.symlinks/plugins/frek_video/macos`)
+
+EXTERNAL SOURCES:
+  FlutterMacOS:
+    :path: Flutter/ephemeral
+  frek_video:
+    :path: Flutter/ephemeral/.symlinks/plugins/frek_video/macos
+
+SPEC CHECKSUMS:
+  FlutterMacOS: d0db08ddef1a9af05a5ec4b724367152bb0500b1
+  frek_video: 99667692ca9a9a42a8e3bc0d600188e2e4438b57
+
+PODFILE CHECKSUM: d3d758b978256d315ec7cb714aa2bc6c3387b142
+
+COCOAPODS: 1.16.2

@@ -92,9 +92,14 @@ abstract interface class PeerHistory {
 }
 
 class SettingsStore implements SignalingSettings {
-  SettingsStore({required this.file});
+  SettingsStore({required this.file, this.legacyFile});
 
   final File file;
+
+  /// The Electron shell pinned `userData` to `.../Application Support/Remoti`,
+  /// so an existing user's server lives there. Read it when this shell has no
+  /// settings of its own yet; writes always go to [file].
+  final File? legacyFile;
 
   /// `~/Library/Application Support/org.frek.remote/settings.json` on macOS.
   factory SettingsStore.forPlatform({Map<String, String>? environment}) {
@@ -102,23 +107,33 @@ class SettingsStore implements SignalingSettings {
     final home = env['HOME'] ?? Directory.current.path;
     return SettingsStore(
       file: File('$home/Library/Application Support/$appSupportFolder/settings.json'),
+      legacyFile: File('$home/Library/Application Support/Remoti/settings.json'),
     );
   }
 
   @override
   Future<String> loadSignalingUrl() async {
+    final own = await _read(file);
+    if (own != null) return own;
+    final inherited = legacyFile == null ? null : await _read(legacyFile!);
+    if (inherited != null) return inherited;
+    return defaultSignalingUrl;
+  }
+
+  /// The normalised URL in [source], or `null` when it is missing or invalid.
+  Future<String?> _read(File source) async {
     try {
-      final parsed = jsonDecode(await file.readAsString());
-      if (parsed is! Map<String, Object?>) return defaultSignalingUrl;
+      final parsed = jsonDecode(await source.readAsString());
+      if (parsed is! Map<String, Object?>) return null;
       final candidate = parsed['signalingUrl'];
-      if (candidate is! String) return defaultSignalingUrl;
+      if (candidate is! String) return null;
       return switch (normalizeSignalingUrl(candidate)) {
         UrlOk(:final url) => url,
-        UrlError() => defaultSignalingUrl,
+        UrlError() => null,
       };
     } on Object {
-      // First run, or an unreadable/corrupt file: fall back to the default.
-      return defaultSignalingUrl;
+      // Missing, unreadable or corrupt: treat as unset.
+      return null;
     }
   }
 

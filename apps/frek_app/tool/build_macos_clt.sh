@@ -36,10 +36,10 @@ FLUTTER_BIN="$(command -v flutter)" || {
 }
 FLUTTER_ROOT="$(cd "$(dirname "$FLUTTER_BIN")/.." && pwd)"
 SDK_ROOT="$(xcrun --sdk macosx --show-sdk-path)"
-OUT="$APP_DIR/build/macos/Build/Products/$CONFIG"
+OUT="$APP_DIR/build/macos-clt/$CONFIG"
 APP="$OUT/Frek Remote.app"
 CONTENTS="$APP/Contents"
-SWIFT_TARGET="arm64-apple-macos13.0"
+SWIFT_TARGET="arm64-apple-macos12.0"
 
 echo "==> flutter assemble ($MODE)"
 rm -rf "$OUT"
@@ -86,7 +86,7 @@ sed \
   -e "s|\$(PRODUCT_BUNDLE_IDENTIFIER)|org.frek.remote|g" \
   -e "s|\$(FLUTTER_BUILD_NAME)|0.1.0|g" \
   -e "s|\$(FLUTTER_BUILD_NUMBER)|1|g" \
-  -e "s|\$(MACOSX_DEPLOYMENT_TARGET)|13.0|g" \
+  -e "s|\$(MACOSX_DEPLOYMENT_TARGET)|12.0|g" \
   -e "s|\$(PRODUCT_COPYRIGHT)|Copyright © 2026 frek.org|g" \
   macos/Runner/Info.plist >"$CONTENTS/Info.plist"
 
@@ -100,7 +100,7 @@ sed \
   "Add :NSAppleEventsUsageDescription string Frek Remote, uzak oturumda fare ve klavye kontrolü için erişilebilirlik izni kullanır." \
   "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
-/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 13.0" "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 12.0" "$CONTENTS/Info.plist" >/dev/null 2>&1 || true
 
 echo "==> compile runner"
 swiftc -O -target "$SWIFT_TARGET" -sdk "$SDK_ROOT" \
@@ -119,3 +119,4 @@ fi
 codesign --force --sign - --entitlements macos/clt_runner/clt.entitlements "$APP"
 
 echo "==> built: $APP"
+echo "    (Xcode builds go to build/macos/Build/Products/$CONFIG; this path stays separate so the two never overwrite each other)"
