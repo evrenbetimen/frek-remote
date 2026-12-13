@@ -233,13 +233,16 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(local.videoTextureId, isNull);
 
-    localTransport.pushVideo(frame());
+    localTransport.pushVideo(frame(bytes: 900));
+    localTransport.pushVideo(frame(keyframe: false, bytes: 120));
     await Future<void>.delayed(Duration.zero);
 
     gate.complete(created);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(local.videoTextureId, 7);
-    expect(created.pushed, hasLength(1));
+    // The keyframe and the delta that references it both survive the wait for
+    // the platform surface, in wire order.
+    expect(created.pushed.map((f) => f.data.length), <int>[900, 120]);
   });
 
   test('a decoder that finishes creating after the session ended is disposed', () async {

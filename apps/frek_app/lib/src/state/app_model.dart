@@ -203,7 +203,7 @@ class AppModel extends ChangeNotifier {
   int _decoderWidth = 0;
   int _decoderHeight = 0;
   int _inFlight = 0;
-  VideoFrame? _pendingFrame;
+  final List<VideoFrame> _pendingFrames = <VideoFrame>[];
   int _decoderGeneration = 0;
   DateTime? _lastKeyframeRequest;
   int _keyframeRequests = 0;
@@ -651,11 +651,14 @@ class AppModel extends ChangeNotifier {
             : 'Video çözücü hazır (kare sayacı)',
         ActivityKind.good,
       );
-      // A keyframe that arrived while the surface was being created is decoded
-      // now, so the first picture does not wait for the next periodic keyframe.
-      final pending = _pendingFrame;
-      _pendingFrame = null;
-      if (pending != null) _submitToDecoder(pending);
+      // Replay what arrived while the surface was being created — the keyframe
+      // and the deltas that reference it — so the first picture does not wait
+      // for the next periodic keyframe and no delta is lost in between.
+      final pending = List<VideoFrame>.of(_pendingFrames);
+      _pendingFrames.clear();
+      for (final frame in pending) {
+        _submitToDecoder(frame);
+      }
     } on Object catch (error) {
       _note('Video çözücü başlatılamadı: $error', ActivityKind.error);
     } finally {
@@ -667,7 +670,7 @@ class AppModel extends ChangeNotifier {
     final decoder = _decoder;
     _decoder = null;
     _decoderGeneration++;
-    _pendingFrame = null;
+    _pendingFrames.clear();
     _videoTextureId = null;
     _decodedFrames = 0;
     _inFlight = 0;
@@ -677,9 +680,21 @@ class AppModel extends ChangeNotifier {
   void _submitToDecoder(VideoFrame frame) {
     final decoder = _decoder;
     if (decoder == null) {
-      // Hold the keyframe that turned up while the decoder was being created;
-      // without parameter sets a delta frame is useless anyway.
-      if (frame.keyframe) _pendingFrame = frame;
+      // Creation is in flight: keep the keyframe plus the deltas that follow
+      // it, so the decoder can start mid-GOP. A new keyframe restarts the queue.
+      if (frame.keyframe) {
+        _pendingFrames.clear();
+      } else if (_pendingFrames.isEmpty) {
+        _framesDropped++;
+        _unreportedDrops++;
+        return;
+      }
+      if (_pendingFrames.length >= 16) {
+        _pendingFrames.removeAt(1);
+        _framesDropped++;
+        _unreportedDrops++;
+      }
+      _pendingFrames.add(frame);
       return;
     }
     // Pull-style window: never let the decoder build a backlog.
