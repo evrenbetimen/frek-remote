@@ -31,7 +31,23 @@ struct Server {
     cancel: CancellationToken,
 }
 
+/// Logging is off unless REMOTI_LOG says otherwise, so a failing run can be
+/// diagnosed without changing the assertions.
+fn init_logs() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let Ok(filter) = std::env::var("REMOTI_LOG") else { return };
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
+            .with_target(true)
+            .with_test_writer()
+            .try_init();
+    });
+}
+
 async fn start_server() -> Server {
+    init_logs();
     let _ = rustls::crypto::ring::default_provider().install_default();
     let cancel = CancellationToken::new();
     let udp = UdpSocket::bind("127.0.0.1:0").await.expect("bind stun");
