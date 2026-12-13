@@ -418,6 +418,12 @@ async fn stream_loop(
                         ctx.ui.event(UiEvent::Control { allowed });
                     }
                     WireMessage::Clipboard { text } => {
+                        if !crate::clipboard::accept_incoming(&text) {
+                            // Refuse before touching the pasteboard: the peer
+                            // does not get to decide how much we hold.
+                            warn!(bytes = text.len(), "oversized clipboard ignored");
+                            continue;
+                        }
                         tracing::debug!(bytes = text.len(), "clipboard received");
                         crate::clipboard::platform::write_text(&text);
                         if let Ok(mut gate) = clip_gate.lock() {
