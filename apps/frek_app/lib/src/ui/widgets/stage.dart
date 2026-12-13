@@ -475,6 +475,8 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   Size _viewport = Size.zero;
   String? _blocked;
 
+  StageKeyboard? _keyboard;
+
   @override
   void initState() {
     super.initState();
@@ -484,7 +486,24 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _keyboard = StageKeyboardScope.maybeOf(context);
+    if (_keyboard != null) _keyboard!.focusStage = _takeKeyboard;
+  }
+
+  /// Puts the keyboard back on the stage, where keys become remote input.
+  void _takeKeyboard() {
+    if (_blocked == null) {
+      _editorFocus.requestFocus();
+    } else {
+      _focus.requestFocus();
+    }
+  }
+
+  @override
   void dispose() {
+    if (_keyboard?.focusStage == _takeKeyboard) _keyboard?.focusStage = null;
     WidgetsBinding.instance.removeObserver(this);
     _focus.removeListener(_onFocusChanged);
     _editor.removeListener(_onEditorValue);
@@ -505,7 +524,10 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   }
 
   void _onFocusChanged() {
-    final focused = _focus.hasFocus;
+    // Either the stage holds the keyboard, or the panels do; the model gates
+    // what is forwarded on exactly this, so the indicator and the wire agree.
+    final focused = _focus.hasFocus || _editorFocus.hasFocus;
+    widget.model.setKeyboardOnStage(focused);
     if (focused == _focused) return;
     if (!focused) {
       _router.clear();
@@ -572,6 +594,7 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   void _onPointerHover(PointerHoverEvent event) => _queueMove(event.localPosition);
 
   void _onPointerDown(PointerDownEvent event) {
+    widget.model.setKeyboardOnStage(true);
     // The editable surface is what gives the platform input method a document
     // to compose into, so it is what takes the keyboard — the surrounding
     // Focus node only watches for focus loss and classifies keys.
@@ -604,7 +627,22 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
     );
   }
 
+  /// `Ctrl+Alt+K` is a local command: it moves the keyboard off the stage and
+  /// into the panel chrome, and the stage says so. Tab is deliberately not used
+  /// for this — while control is on, Tab belongs to the remote, which is what a
+  /// remote desktop has to do.
+  bool _isPanelChord(KeyEvent event) {
+    if (event is! KeyDownEvent) return false;
+    if (event.logicalKey != LogicalKeyboardKey.keyK) return false;
+    final keyboard = HardwareKeyboard.instance;
+    return keyboard.isControlPressed && keyboard.isAltPressed;
+  }
+
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (_isPanelChord(event) && _keyboard?.hasPanel == true) {
+      _keyboard!.toPanel();
+      return KeyEventResult.handled;
+    }
     // Raw keys only for shortcuts and functional keys; everything else is left
     // to the platform text input, whose committed text is sent from
     // [_onEditorValue]. Sending both would type every character twice.
@@ -697,7 +735,13 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
                           Positioned(
                             right: 10,
                             top: 10,
-                            child: _InputHint(focused: _focused, blocked: blocked),
+                            child: _InputHint(
+                              focused: _focused,
+                              blocked: blocked,
+                              // Exactly when the panel took the keyboard; the
+                              // model flag is set by the handoff, not guessed.
+                              keyboardElsewhere: !_focused && model.keyboardOnStage == false,
+                            ),
                           ),
                           if (blocked == null) _textSurface(),
                         ],
@@ -791,14 +835,25 @@ class _SwitchingStreamBanner extends StatelessWidget {
 
 /// Tells the user who owns the keyboard: the remote, or this window.
 class _InputHint extends StatelessWidget {
-  const _InputHint({required this.focused, required this.blocked});
+  const _InputHint({
+    required this.focused,
+    required this.blocked,
+    this.keyboardElsewhere = false,
+  });
 
   final bool focused;
   final String? blocked;
 
+  /// The panels hold the keyboard; the stage must not claim it does.
+  final bool keyboardElsewhere;
+
   @override
   Widget build(BuildContext context) {
-    final (icon, text, color) = blocked != null
+    // Where the keyboard is matters more than why input is blocked: a user who
+    // tabbed into the panel has to be told, even on a view-only session.
+    final (icon, text, color) = keyboardElsewhere
+        ? (Icons.keyboard_hide, 'Klavye panelde · Esc ile dön', FrekColors.textMuted)
+        : blocked != null
         ? (Icons.block, blocked!, FrekColors.warning)
         : focused
         ? (Icons.keyboard, 'Klavye uzakta', FrekColors.accent)

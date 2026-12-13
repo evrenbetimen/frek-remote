@@ -3,6 +3,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../state/app_model.dart';
 import 'app_scope.dart';
@@ -97,10 +98,21 @@ class _ShellScreenState extends State<ShellScreen> {
       );
   }
 
+  /// Escape anywhere outside the stage hands the keyboard back to it, so a user
+  /// who tabbed into the chrome is never stranded there.
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent || event.logicalKey != LogicalKeyboardKey.escape) {
+      return KeyEventResult.ignored;
+    }
+    if (AppScope.of(context).keyboardOnStage) return KeyEventResult.ignored;
+    StageKeyboardScope.maybeOf(context)?.toStage();
+    return KeyEventResult.handled;
+  }
+
   @override
   Widget build(BuildContext context) {
     final model = AppScope.of(context);
-    return Scaffold(
+    final shell = Scaffold(
       body: Column(
         children: [
           TopBar(onEditServer: () => _editServer(model)),
@@ -152,6 +164,7 @@ class _ShellScreenState extends State<ShellScreen> {
         ],
       ),
     );
+    return Focus(onKeyEvent: _onKey, child: shell);
   }
 }
 
