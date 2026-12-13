@@ -1023,7 +1023,10 @@ mod tests {
         let (mut send, mut recv) = timeout(Duration::from_secs(5), rx).await.unwrap().unwrap().unwrap();
         let header = FileHeader { id: 99, name: "huge.iso".into(), size: MAX_FILE_BYTES + 1 };
         write_record(&mut send, &encode_binary(&header).unwrap()).await.unwrap();
-        send.write_all(&0u32.to_le_bytes()).await.unwrap();
+        // The receiver may stop the stream the instant it refuses, which turns
+        // any further write into `Stopped`. Only the verdict proves anything,
+        // and requiring this write to land made the test a scheduler race.
+        let _ = send.write_all(&0u32.to_le_bytes()).await;
 
         let (code, reason) = read_verdict(&mut recv).await.expect("no verdict from the receiver");
         assert_eq!(code, VERDICT_REJECTED);
