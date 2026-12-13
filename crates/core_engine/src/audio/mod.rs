@@ -7,6 +7,7 @@
 
 pub mod codec;
 pub mod jitter;
+pub mod pipeline;
 pub mod resample;
 
 /// Opus's native rate. Every capture path converts to this before encoding.
@@ -31,6 +32,7 @@ pub const MAX_PACKET_BYTES: usize = 1_500;
 
 pub use codec::{AudioDecoder, AudioEncoder};
 pub use jitter::{JitterBuffer, Playout};
+pub use pipeline::{Packetizer, Player};
 pub use resample::Resampler;
 
 #[derive(Debug, thiserror::Error)]
