@@ -152,6 +152,16 @@ impl StreamOutput {
     }
 }
 
+/// Whether this macOS exposes the ScreenCaptureKit audio API (13 and later).
+///
+/// # Safety
+/// `config` must be a live `SCStreamConfiguration`.
+unsafe fn supports_audio(config: &SCStreamConfiguration) -> bool {
+    use objc2::runtime::Sel;
+    let responds: bool = unsafe { msg_send![config, respondsToSelector: Sel::register(c"setCapturesAudio:")] };
+    responds
+}
+
 /// Interleaved `f32` from an SCK audio sample buffer.
 ///
 /// SCK delivers planar float samples at the requested rate. Planar channels are
@@ -330,6 +340,9 @@ impl SckCapturer {
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
             config.setShowsCursor(true);
             config.setQueueDepth(3);
+            // The audio selectors arrived in macOS 13. On Monterey the video
+            // path must still work, so audio is simply not attached.
+            let audio = audio && supports_audio(&config);
             if audio {
                 // 48 kHz stereo interleaved downstream; excluding our own
                 // process keeps the viewer's playback out of the capture loop.

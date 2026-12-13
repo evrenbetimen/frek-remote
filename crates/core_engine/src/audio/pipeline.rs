@@ -67,6 +67,9 @@ pub struct Player {
     jitter: JitterBuffer,
     channels: usize,
     scratch: Vec<f32>,
+    /// Timestamp of the newest packet decoded, so a gap is concealed in order
+    /// rather than after later packets have advanced the decoder state.
+    last_pts_us: Option<u64>,
 }
 
 impl Player {
@@ -78,10 +81,29 @@ impl Player {
             jitter: JitterBuffer::new(channels, target_frames, max_frames),
             channels,
             scratch: vec![0.0; SAMPLES_PER_FRAME * channels],
+            last_pts_us: None,
         })
     }
 
     pub fn push_packet(&mut self, pts_us: u64, packet: &[u8]) -> Result<(), AudioError> {
+        // Opus decoding and concealment are stateful, so a gap has to be
+        // concealed where it happened. Concealing it later, at playout, would
+        // run concealment on a decoder that has already moved past it.
+        if let Some(prev) = self.last_pts_us {
+            let mut expected = prev + FRAME_US;
+            let mut missing = pts_us.saturating_sub(expected) / FRAME_US;
+            // A long gap means a stalled stream, not loss: resync rather than
+            // synthesising seconds of audio.
+            if missing <= MAX_CONCEAL_RUN {
+                while missing > 0 {
+                    let n = self.decoder.conceal(&mut self.scratch)?;
+                    self.jitter.push(expected, self.scratch[..n * self.channels].to_vec());
+                    expected += FRAME_US;
+                    missing -= 1;
+                }
+            }
+        }
+        self.last_pts_us = Some(pts_us);
         let n = self.decoder.decode(packet, &mut self.scratch)?;
         self.jitter.push(pts_us, self.scratch[..n * self.channels].to_vec());
         Ok(())
@@ -108,6 +130,9 @@ impl Player {
         self.jitter.stats()
     }
 }
+
+/// Longest run of missing frames worth concealing before resyncing.
+const MAX_CONCEAL_RUN: u64 = 5;
 
 #[cfg(test)]
 mod tests {

@@ -455,6 +455,9 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
         };
         let mut packets = Vec::new();
         let mut seq = 0u64;
+        // Where this stream sits on the session timeline: the packetizer's own
+        // spacing is preserved, just shifted onto the shared origin.
+        let base_pts_us = origin.elapsed().as_micros() as u64;
         let mut window = (Instant::now(), 0u64, 0usize);
         loop {
             let chunk = match chunks.recv_timeout(Duration::from_millis(500)) {
@@ -471,10 +474,10 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
                 warn!(error = %e, "audio encode failed");
                 continue;
             }
-            for (_, _, data) in packets.drain(..) {
-                // Stamp from the session origin, not the packetizer's own
-                // counter, so audio and video carry the same timeline.
-                let pts_us = origin.elapsed().as_micros() as u64;
+            for (_, pts_us, data) in packets.drain(..) {
+                // Evenly spaced by the packetizer, then shifted onto the origin
+                // that video also uses.
+                let pts_us = base_pts_us + pts_us;
                 window.1 += 1;
                 window.2 += data.len();
                 let frame = AudioFrame { seq, pts_us, data: Bytes(data) };
