@@ -87,7 +87,7 @@ class HostPanel extends StatelessWidget {
           SwitchListTile.adaptive(
             // The agent owns this state: the switch shows what it reported and
             // never claims audio the agent has not confirmed.
-            value: model.audioEnabled ?? false,
+            value: model.audioEnabledFor(SessionRole.host) ?? false,
             onChanged: model.hosting ? model.setHostAudio : null,
             contentPadding: EdgeInsets.zero,
             dense: true,
@@ -95,13 +95,13 @@ class HostPanel extends StatelessWidget {
             subtitle: Text(
               !model.hosting
                   ? 'Erişim açıkken kullanılabilir.'
-                  : switch (model.audioEnabled) {
+                  : switch (model.audioEnabledFor(SessionRole.host)) {
                       true =>
-                        model.audioCapturing
+                        model.audioCapturingFor(SessionRole.host)
                             ? 'Ses gönderiliyor (ajan doğruladı).'
                             : 'Ses açık; yakalama bekleniyor.',
                       false =>
-                        'Ses akışı yok${model.audioReason != null ? ' · ${model.audioReason}' : ''}',
+                        'Ses akışı yok${model.audioReasonFor(SessionRole.host) != null ? ' · ${model.audioReasonFor(SessionRole.host)}' : ''}',
                       null => 'Ajan ses durumunu bildirmedi.',
                     },
               style: const TextStyle(fontSize: 11, color: FrekColors.textMuted),

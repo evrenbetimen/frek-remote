@@ -182,9 +182,9 @@ class AppModel extends ChangeNotifier {
   bool _screenPermission = false;
   bool _inputPermission = false;
   bool _permissionsKnown = false;
-  bool? _audioEnabled;
-  bool _audioCapturing = false;
-  String? _audioReason;
+  final Map<SessionRole, bool> _audioEnabled = <SessionRole, bool>{};
+  final Map<SessionRole, bool> _audioCapturing = <SessionRole, bool>{};
+  final Map<SessionRole, String?> _audioReason = <SessionRole, String?>{};
   HostPhase _hostPhase = HostPhase.off;
   HostInfo? _host;
   SessionInfo? _viewerSession;
@@ -225,14 +225,14 @@ class AppModel extends ChangeNotifier {
   bool get inputPermission => _inputPermission;
   bool get permissionsKnown => _permissionsKnown;
 
-  /// Null until the agent says anything about audio: a switch position never
-  /// means sound is flowing.
-  bool? get audioEnabled => _audioEnabled;
+  /// What the agent last said about one side's audio; null means it has not
+  /// spoken yet, so the UI shows unknown instead of guessing.
+  bool? audioEnabledFor(SessionRole role) => _audioEnabled[role];
 
-  /// True while the agent is actually moving audio, measured by it.
-  bool get audioCapturing => _audioCapturing;
+  bool audioCapturingFor(SessionRole role) => _audioCapturing[role] ?? false;
 
-  String? get audioReason => _audioReason;
+  String? audioReasonFor(SessionRole role) => _audioReason[role];
+
   HostPhase get hostPhase => _hostPhase;
   HostInfo? get host => _host;
   bool get allowControl => _allowControl;
@@ -518,9 +518,9 @@ class AppModel extends ChangeNotifier {
         _host = null;
         _hostSession = null;
         _stream = StreamStats.empty;
-        _audioEnabled = null;
-        _audioCapturing = false;
-        _audioReason = null;
+        _audioEnabled.remove(SessionRole.host);
+        _audioCapturing.remove(SessionRole.host);
+        _audioReason.remove(SessionRole.host);
         _note('Erişim kapatıldı', ActivityKind.info);
       case SessionEvent(:final role, :final state, :final peer, :final transport, :final reason):
         _applySession(role: role, state: state, peer: peer, transport: transport, reason: reason);
@@ -548,15 +548,16 @@ class AppModel extends ChangeNotifier {
           'İzinler · Ekran Kaydı ${screen ? 'açık' : 'kapalı'} · Erişilebilirlik ${input ? 'açık' : 'kapalı'}',
           screen && input ? ActivityKind.good : ActivityKind.warn,
         );
-      case AudioEvent(:final enabled, :final capturing, :final reason):
-        final changed = _audioEnabled != enabled || _audioCapturing != capturing;
-        _audioEnabled = enabled;
-        _audioCapturing = capturing;
-        _audioReason = reason;
+      case AudioEvent(:final role, :final enabled, :final capturing, :final reason):
+        final changed =
+            _audioEnabled[role] != enabled || (_audioCapturing[role] ?? false) != capturing;
+        _audioEnabled[role] = enabled;
+        _audioCapturing[role] = capturing;
+        _audioReason[role] = reason;
         _note(
-          enabled
-              ? (capturing ? 'Ses akışı açık · paketler geliyor' : 'Ses açık · paket bekleniyor')
-              : 'Ses akışı kapalı${reason != null ? ' · $reason' : ''}',
+          '${_roleLabel(role)} · '
+          '${enabled ? (capturing ? 'ses akıyor' : 'ses açık, paket bekleniyor') : 'ses kapalı'}'
+          '${reason != null ? ' · $reason' : ''}',
           enabled ? ActivityKind.good : ActivityKind.info,
           quiet: !changed,
         );
@@ -794,9 +795,9 @@ class AppModel extends ChangeNotifier {
     _signalingDeviceId = null;
     _signalingProblem = null;
     _permissionsKnown = false;
-    _audioEnabled = null;
-    _audioCapturing = false;
-    _audioReason = null;
+    _audioEnabled.clear();
+    _audioCapturing.clear();
+    _audioReason.clear();
     _linkStats = LinkStats.empty;
     _stream = StreamStats.empty;
     _sawKeyframe = false;

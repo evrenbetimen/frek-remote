@@ -20,7 +20,7 @@ use crate::handshake;
 use crate::host::{self, HostContext, HostOutcome};
 use crate::identity::{self, DeviceIdentity};
 use crate::input;
-use crate::ipc::{UiCommand, UiEvent, UiSink};
+use crate::ipc::{SessionRole, UiCommand, UiEvent, UiSink};
 use crate::router::{Router, SessionInbox};
 use crate::signaling::{SignalingClient, SignalingEvent, SignalingSender};
 use crate::viewer::{self, ViewerCommand, ViewerContext};
@@ -154,6 +154,17 @@ impl Agent {
             UiCommand::HostSetAudio { enabled } => {
                 if let Some(h) = &self.host {
                     h.audio.send_replace(enabled);
+                    // With no viewer connected the stream loop is not running,
+                    // so acknowledge the stored setting here; otherwise the
+                    // switch would look ignored until someone joins.
+                    if h.active.is_none() {
+                        self.ui.event(UiEvent::Audio {
+                            role: SessionRole::Host,
+                            enabled,
+                            capturing: false,
+                            reason: None,
+                        });
+                    }
                 }
             }
             UiCommand::ViewerSetAudio { enabled } => {
@@ -163,7 +174,6 @@ impl Agent {
             }
             UiCommand::ViewerConnect { device_id, password, codecs } => self.start_viewer(device_id, password, codecs),
             UiCommand::ViewerDisconnect => self.stop_viewer(),
-            UiCommand::ViewerSetAudio { enabled } => self.to_viewer(ViewerCommand::SetAudio { enabled }),
             UiCommand::ViewerInput { event } => self.to_viewer(ViewerCommand::Input(event)),
             UiCommand::ViewerRequestKeyframe => self.to_viewer(ViewerCommand::RequestKeyframe),
             UiCommand::ViewerReport { frames_dropped, decode_queue } => {

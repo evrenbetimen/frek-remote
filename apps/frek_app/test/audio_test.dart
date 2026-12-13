@@ -79,9 +79,9 @@ void main() {
   tearDown(() => model.dispose());
 
   test('audio is unknown until the agent speaks', () {
-    expect(model.audioEnabled, isNull);
-    expect(model.audioCapturing, isFalse);
-    expect(model.audioReason, isNull);
+    expect(model.audioEnabledFor(SessionRole.host), isNull);
+    expect(model.audioCapturingFor(SessionRole.host), isFalse);
+    expect(model.audioReasonFor(SessionRole.host), isNull);
   });
 
   test('the switch renders the agent state, never the request', () async {
@@ -94,16 +94,16 @@ void main() {
     expect(transport.sent.single['type'], 'host.setAudio');
     expect(transport.sent.single['enabled'], isTrue);
     // Nothing changed locally: only the agent may claim audio is on.
-    expect(model.audioEnabled, isNull);
+    expect(model.audioEnabledFor(SessionRole.host), isNull);
 
-    transport.emit(const AudioEvent(enabled: true, capturing: false));
+    transport.emit(const AudioEvent(role: SessionRole.host, enabled: true, capturing: false));
     await Future<void>.delayed(Duration.zero);
-    expect(model.audioEnabled, isTrue);
-    expect(model.audioCapturing, isFalse);
+    expect(model.audioEnabledFor(SessionRole.host), isTrue);
+    expect(model.audioCapturingFor(SessionRole.host), isFalse);
 
-    transport.emit(const AudioEvent(enabled: true, capturing: true));
+    transport.emit(const AudioEvent(role: SessionRole.host, enabled: true, capturing: true));
     await Future<void>.delayed(Duration.zero);
-    expect(model.audioCapturing, isTrue);
+    expect(model.audioCapturingFor(SessionRole.host), isTrue);
   });
 
   test('a refused audio request explains itself', () async {
@@ -112,12 +112,12 @@ void main() {
     await Future<void>.delayed(Duration.zero);
 
     transport.emit(
-      const AudioEvent(enabled: false, capturing: false, reason: 'bu arka uçta ses yakalama yok'),
+      const AudioEvent(role: SessionRole.host, enabled: false, capturing: false, reason: 'bu arka uçta ses yakalama yok'),
     );
     await Future<void>.delayed(Duration.zero);
 
-    expect(model.audioEnabled, isFalse);
-    expect(model.audioReason, 'bu arka uçta ses yakalama yok');
+    expect(model.audioEnabledFor(SessionRole.host), isFalse);
+    expect(model.audioReasonFor(SessionRole.host), 'bu arka uçta ses yakalama yok');
     expect(
       model.activity.any((e) => e.text.contains('bu arka uçta ses yakalama yok')),
       isTrue,
@@ -133,21 +133,31 @@ void main() {
     model.setViewerAudio(false);
     expect(transport.sent.single['type'], 'viewer.setAudio');
     expect(transport.sent.single['enabled'], isFalse);
-    expect(model.audioEnabled, isNull);
+    expect(model.audioEnabledFor(SessionRole.host), isNull);
 
-    transport.emit(const AudioEvent(enabled: false, capturing: false));
+    transport.emit(const AudioEvent(role: SessionRole.host, enabled: false, capturing: false));
     await Future<void>.delayed(Duration.zero);
-    expect(model.audioEnabled, isFalse);
+    expect(model.audioEnabledFor(SessionRole.host), isFalse);
+  });
+
+  test('host and viewer audio never overwrite each other', () async {
+    transport.emit(const AudioEvent(role: SessionRole.viewer, enabled: true, capturing: true));
+    transport.emit(const AudioEvent(role: SessionRole.host, enabled: false, capturing: false));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(model.audioEnabledFor(SessionRole.viewer), isTrue);
+    expect(model.audioCapturingFor(SessionRole.viewer), isTrue);
+    expect(model.audioEnabledFor(SessionRole.host), isFalse);
   });
 
   test('session teardown resets audio to unknown', () async {
-    transport.emit(const AudioEvent(enabled: true, capturing: true));
+    transport.emit(const AudioEvent(role: SessionRole.host, enabled: true, capturing: true));
     await Future<void>.delayed(Duration.zero);
-    expect(model.audioEnabled, isTrue);
+    expect(model.audioEnabledFor(SessionRole.host), isTrue);
 
     transport.emit(const HostStoppedEvent());
     await Future<void>.delayed(Duration.zero);
-    expect(model.audioEnabled, isNull);
-    expect(model.audioCapturing, isFalse);
+    expect(model.audioEnabledFor(SessionRole.host), isNull);
+    expect(model.audioCapturingFor(SessionRole.host), isFalse);
   });
 }

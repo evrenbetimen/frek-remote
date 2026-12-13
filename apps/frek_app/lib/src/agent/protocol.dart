@@ -97,6 +97,7 @@ sealed class UiEvent {
         );
       case 'audio':
         return AudioEvent(
+          role: sessionRoleFrom(_string(json['role'])) ?? SessionRole.viewer,
           enabled: json['enabled'] == true,
           capturing: json['capturing'] == true,
           reason: _string(json['reason']),
@@ -208,8 +209,16 @@ class PermissionsEvent extends UiEvent {
 /// Whether audio is really flowing. Only the agent can say: [enabled] is its own
 /// switch, [capturing] is measured from the packets or chunks it is moving.
 class AudioEvent extends UiEvent {
-  const AudioEvent({required this.enabled, required this.capturing, this.reason});
+  const AudioEvent({
+    required this.role,
+    required this.enabled,
+    required this.capturing,
+    this.reason,
+  });
 
+  /// A machine can host and view at once, so each side reports separately and
+  /// never overwrites the other's control.
+  final SessionRole role;
   final bool enabled;
   final bool capturing;
   final String? reason;
