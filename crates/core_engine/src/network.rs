@@ -1107,6 +1107,24 @@ mod tests {
         drop(idle);
     }
 
+    /// A direct path that cannot work must spend its phase, not the session
+    /// window: the relay is offered as soon as this returns.
+    #[tokio::test]
+    async fn a_dead_direct_path_returns_within_its_phase() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = blackhole.local_addr().unwrap();
+        let targets = [Candidate { addr, kind: CandidateKind::Host }];
+        let cert = HostCertificate::generate().unwrap();
+
+        let started = Instant::now();
+        let phase = Duration::from_secs(3);
+        let result = connect_viewer(bind_udp(0).await.unwrap(), &targets, cert.sha256, phase).await;
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "a silent peer cannot connect");
+        assert!(elapsed < phase + Duration::from_millis(400), "must give up at its phase boundary, took {elapsed:?}");
+    }
+
     /// Stress harness: a blackholed candidate in front of the real one must not
     /// eat the dial budget. Ignored by default; run with
     /// `cargo test -p remoti-core --lib stress_dial -- --ignored --nocapture`.
