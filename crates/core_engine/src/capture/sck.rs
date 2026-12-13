@@ -161,9 +161,8 @@ impl StreamOutput {
 /// `sample` must be a live sample buffer handed to a stream output callback.
 unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     let mut needed = 0usize;
-    // SAFETY: a null list asks the framework for the size it needs; the sample
-    // buffer stays alive for the duration of the callback, so the block buffer
-    // does not need to be retained separately.
+    let mut block: *mut objc2_core_media::CMBlockBuffer = std::ptr::null_mut();
+    // SAFETY: a null list asks the framework for the size it needs.
     let status = unsafe {
         sample.audio_buffer_list_with_retained_block_buffer(
             &mut needed,
@@ -172,9 +171,14 @@ unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
             None,
             None,
             0,
-            std::ptr::null_mut(),
+            &mut block,
         )
     };
+    if !block.is_null() {
+        // The first call may still hand one back; only the second owns samples.
+        drop(unsafe { CFRetained::from_raw(std::ptr::NonNull::new_unchecked(block)) });
+        block = std::ptr::null_mut();
+    }
     if status != 0 || needed == 0 {
         return None;
     }
@@ -190,12 +194,14 @@ unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
             None,
             None,
             0,
-            std::ptr::null_mut(),
+            &mut block,
         )
     };
-    if status != 0 {
+    if status != 0 || block.is_null() {
         return None;
     }
+    // Owns the samples until the copy below is finished.
+    let _block = unsafe { CFRetained::from_raw(std::ptr::NonNull::new(block)?) };
 
     // SAFETY: the framework filled `list` with `mNumberBuffers` descriptors whose
     // data pointers stay valid while the retained block buffer is alive.
