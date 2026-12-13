@@ -17,6 +17,7 @@ class LaunchOptions {
     this.exitAfter,
     this.repoRoot,
     this.capture,
+    this.decodeFaultAfter,
   });
 
   final String? agentPath;
@@ -30,6 +31,10 @@ class LaunchOptions {
   /// `auto` (real screen) or `synthetic`; forwarded to the agent as `--capture`.
   final String? capture;
 
+  /// Test hook: after this many seconds of a live viewer session, damage one
+  /// access unit so the decode-recovery path can be observed end to end.
+  final Duration? decodeFaultAfter;
+
   /// Extra arguments for `remoti-agent` (currently just the capture backend).
   List<String> get agentArgs => [if (capture != null) ...['--capture', capture!]];
 
@@ -42,6 +47,7 @@ class LaunchOptions {
     String? capture;
     var autoHost = false;
     Duration? exitAfter;
+    Duration? decodeFaultAfter;
 
     /// The value of a `--flag value` or `--flag=value` option; `i` is advanced
     /// past the value only when it was a separate argument.
@@ -71,6 +77,8 @@ class LaunchOptions {
           autoPassword = take('--password');
         case '--capture':
           capture = take('--capture');
+        case '--decode-fault-after':
+          decodeFaultAfter = Duration(seconds: int.tryParse(take('--decode-fault-after') ?? '') ?? 0);
         case '--auto-host':
           autoHost = true;
         case '--exit-after':
@@ -87,6 +95,7 @@ class LaunchOptions {
       exitAfter: exitAfter,
       repoRoot: repoRoot,
       capture: capture,
+      decodeFaultAfter: decodeFaultAfter,
     );
   }
 }

@@ -63,6 +63,8 @@ class _FrekAppState extends State<FrekApp> {
   }
 
   String _lastSnapshot = '';
+  DateTime? _sessionStartedAt;
+  bool _faultInjected = false;
 
   /// Mirrors every state change into the log (so a scripted run is auditable)
   /// and applies the dev switches once the agent is on the signaling server.
@@ -70,6 +72,7 @@ class _FrekAppState extends State<FrekApp> {
   void _onModelChanged() {
     final host = _model.host;
     final session = _model.session;
+    final sessionState = session?.state.name ?? 'none';
     final snapshot = [
       'agent=${_model.agentState.name}',
       'signaling=${_model.signalingConnected}',
@@ -89,6 +92,16 @@ class _FrekAppState extends State<FrekApp> {
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
     debugPrint('[selfcheck] $snapshot');
+
+    final faultAfter = widget.options.decodeFaultAfter;
+    if (faultAfter != null && !_faultInjected && sessionState == 'connected') {
+      _sessionStartedAt ??= DateTime.now();
+      if (DateTime.now().difference(_sessionStartedAt!).inSeconds >= faultAfter.inSeconds) {
+        _faultInjected = true;
+        debugPrint('[selfcheck] injecting decode fault (debugCorruptNextFrame)');
+        unawaited(_model.debugCorruptNextFrame());
+      }
+    }
 
     if (_scriptStarted || !_model.signalingConnected) return;
     _scriptStarted = true;
