@@ -47,8 +47,10 @@ pub struct HostContext {
     pub capture: CaptureBackend,
     pub codec: CodecPreference,
     pub rate: RateConfig,
-    /// Capture system audio alongside video.
+    /// Start the session with audio enabled. Capture is attached either way so
+    /// `host.setAudio` can turn sending on later; only sending is gated.
     pub audio: bool,
+    pub audio_enabled: watch::Receiver<bool>,
     pub allow_control: watch::Receiver<bool>,
     pub cancel: CancellationToken,
 }
@@ -298,31 +300,36 @@ async fn stream_loop(
     // One origin for the whole session: audio and video share it so the viewer
     // can line them up without guessing.
     let session_origin = Instant::now();
-    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, ctx.audio)
+    // Audio is attached whenever the capture backend supports it, because
+    // ScreenCaptureKit has to be configured before the stream starts; the
+    // switch below decides whether any of it leaves the machine.
+    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, true)
         .map_err(|e| SessionError::Capture(e.to_string()))?;
 
     link.sender.send(&WireMessage::ControlPermission { allowed: initially_allowed }).await?;
 
-    // Audio is announced once per session, whether or not it flows, so the UI
-    // can show a real state instead of an optimistic toggle.
-    if ctx.audio {
-        match audio_chunks {
-            Some(chunks) => {
-                spawn_audio_sender(ctx.ui.clone(), link.sender.clone(), chunks, session_origin);
-                ctx.ui.event(UiEvent::Audio { enabled: true, reason: None });
-            }
-            None => {
-                // The capture backend could not attach audio (no v6 SCK, no
-                // permission, or a platform without a backend yet).
-                warn!("audio requested but the capture backend produced none");
-                ctx.ui.event(UiEvent::Audio {
-                    enabled: false,
-                    reason: Some("audio capture is unavailable on this backend".into()),
-                });
-            }
+    // Audio state is announced from what the sender actually does, never from
+    // the switch alone.
+    match audio_chunks {
+        Some(chunks) => spawn_audio_sender(
+            ctx.ui.clone(),
+            link.sender.clone(),
+            chunks,
+            session_origin,
+            ctx.audio_enabled.clone(),
+            *ctx.audio_enabled.borrow(),
+        ),
+        None => {
+            // The capture backend could not attach audio (no v6 SCK, no
+            // permission, or a platform without a backend yet).
+            warn!("audio requested but the capture backend produced none");
+            ctx.ui.event(UiEvent::Audio {
+                role: SessionRole::Host,
+                enabled: false,
+                capturing: false,
+                reason: Some("bu arka uçta ses yakalama yok".into()),
+            });
         }
-    } else {
-        ctx.ui.event(UiEvent::Audio { enabled: false, reason: None });
     }
 
     let mut tick = interval(CONTROL_TICK);
@@ -444,15 +451,32 @@ async fn stream_loop(
 
 /// Encodes captured audio and hands packets to the link from a dedicated
 /// thread: capture callbacks must never wait on the QUIC send path.
-fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::device::AudioChunks, origin: Instant) {
+fn spawn_audio_sender(
+    ui: UiSink,
+    sender: SecureSender,
+    chunks: crate::audio::device::AudioChunks,
+    origin: Instant,
+    enabled: watch::Receiver<bool>,
+    initially_enabled: bool,
+) {
+    ui.event(UiEvent::Audio { role: SessionRole::Host, enabled: initially_enabled, capturing: false, reason: None });
     let spawned = std::thread::Builder::new().name("audio-send".into()).spawn(move || {
         let mut packetizer = match audio::Packetizer::new(audio::SAMPLE_RATE, audio::AUDIO_CHANNELS, 0) {
             Ok(p) => p,
             Err(e) => {
-                ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+                ui.event(UiEvent::Audio {
+                    role: SessionRole::Host,
+                    enabled: false,
+                    capturing: false,
+                    reason: Some(e.to_string()),
+                });
                 return;
             }
         };
+        let mut on = *enabled.borrow();
+        let mut enabled = enabled;
+        let mut live = false;
+        let mut last_sent = Instant::now();
         let mut packets = Vec::new();
         let mut seq = 0u64;
         // Where this stream sits on the session timeline: the packetizer's own
@@ -460,16 +484,45 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
         let base_pts_us = origin.elapsed().as_micros() as u64;
         let mut window = (Instant::now(), 0u64, 0usize);
         loop {
-            let chunk = match chunks.recv_timeout(Duration::from_millis(500)) {
+            // A switch change takes effect immediately; chunks keep draining so
+            // a disabled stream never builds a backlog.
+            if enabled.has_changed().unwrap_or(false) {
+                on = *enabled.borrow_and_update();
+                if !on {
+                    live = false;
+                }
+                ui.event(UiEvent::Audio { role: SessionRole::Host, enabled: on, capturing: false, reason: None });
+            }
+            let chunk = match chunks.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok(chunk)) => chunk,
                 Ok(Err(e)) => {
                     warn!(error = %e, "audio capture stopped");
-                    ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+                    ui.event(UiEvent::Audio {
+                        role: SessionRole::Host,
+                        enabled: false,
+                        capturing: false,
+                        reason: Some(e.to_string()),
+                    });
                     return;
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if live && last_sent.elapsed() > Duration::from_secs(2) {
+                        live = false;
+                        ui.event(UiEvent::Audio {
+                            role: SessionRole::Host,
+                            enabled: on,
+                            capturing: false,
+                            reason: Some("ses yakalama durdu".into()),
+                        });
+                    }
+                    continue;
+                }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
             };
+            if !on {
+                continue;
+            }
+            last_sent = Instant::now();
             if let Err(e) = packetizer.push(&chunk, &mut packets) {
                 warn!(error = %e, "audio encode failed");
                 continue;
@@ -483,7 +536,17 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
                 let frame = AudioFrame { seq, pts_us, data: Bytes(data) };
                 seq += 1;
                 match sender.try_send_audio(frame) {
-                    Ok(VideoSend::Queued) => {}
+                    Ok(VideoSend::Queued) => {
+                        if !live {
+                            live = true;
+                            ui.event(UiEvent::Audio {
+                                role: SessionRole::Host,
+                                enabled: on,
+                                capturing: true,
+                                reason: None,
+                            });
+                        }
+                    }
                     Ok(VideoSend::Dropped) => debug!("audio queue full; frame dropped"),
                     Err(_) => return,
                 }

@@ -18,6 +18,7 @@ class LaunchOptions {
     this.repoRoot,
     this.capture,
     this.decodeFaultAfter,
+    this.audio = false,
   });
 
   final String? agentPath;
@@ -35,6 +36,10 @@ class LaunchOptions {
   /// access unit so the decode-recovery path can be observed end to end.
   final Duration? decodeFaultAfter;
 
+  /// `--audio`: once a session exists, ask the agent for audio exactly as the
+  /// panel's switch (host) or the mute button (viewer) does.
+  final bool audio;
+
   /// Extra arguments for `remoti-agent` (currently just the capture backend).
   List<String> get agentArgs => [if (capture != null) ...['--capture', capture!]];
 
@@ -46,6 +51,7 @@ class LaunchOptions {
     String? repoRoot;
     String? capture;
     var autoHost = false;
+    var audio = false;
     Duration? exitAfter;
     Duration? decodeFaultAfter;
 
@@ -81,6 +87,8 @@ class LaunchOptions {
           decodeFaultAfter = Duration(seconds: int.tryParse(take('--decode-fault-after') ?? '') ?? 0);
         case '--auto-host':
           autoHost = true;
+        case '--audio':
+          audio = true;
         case '--exit-after':
           exitAfter = Duration(seconds: int.tryParse(take('--exit-after') ?? '') ?? 0);
       }
@@ -96,6 +104,7 @@ class LaunchOptions {
       repoRoot: repoRoot,
       capture: capture,
       decodeFaultAfter: decodeFaultAfter,
+      audio: audio,
     );
   }
 }

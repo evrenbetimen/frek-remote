@@ -298,6 +298,41 @@ class SessionStrip extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               if (transport != null) Pill(label: linkKindLabel(transport)),
+              if (session?.role == SessionRole.viewer) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: switch (model.audioEnabledFor(SessionRole.viewer)) {
+                    true =>
+                      model.audioCapturingFor(SessionRole.viewer)
+                          ? 'Uzak sesten paketler geliyor'
+                          : 'Ses açık; henüz paket gelmedi',
+                    false => 'Ses akışı yok${model.audioReasonFor(SessionRole.viewer) != null ? ' · ${model.audioReasonFor(SessionRole.viewer)}' : ''}',
+                    null => 'Ajan ses durumu bildirmedi',
+                  },
+                  child: Pill(
+                    label: model.audioEnabledFor(SessionRole.viewer) == true
+                        ? (model.audioCapturingFor(SessionRole.viewer) ? 'SES · AKIYOR' : 'SES · AÇIK')
+                        : model.audioEnabledFor(SessionRole.viewer) == false
+                        ? 'SES · KAPALI'
+                        : 'SES · —',
+                    color: model.audioEnabledFor(SessionRole.viewer) == true
+                        ? (model.audioCapturingFor(SessionRole.viewer) ? FrekColors.accent : FrekColors.warning)
+                        : FrekColors.textMuted,
+                  ),
+                ),
+                IconButton(
+                  tooltip: model.audioEnabledFor(SessionRole.viewer) == true ? 'Sesi kapat' : 'Sesi aç',
+                  iconSize: 15,
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    model.audioEnabledFor(SessionRole.viewer) == true ? Icons.volume_up : Icons.volume_off,
+                    color: FrekColors.textMuted,
+                  ),
+                  onPressed: session?.state == SessionState.connected
+                      ? () => model.setViewerAudio(model.audioEnabledFor(SessionRole.viewer) != true)
+                      : null,
+                ),
+              ],
               const Spacer(),
               if (session?.role == SessionRole.viewer && session?.state == SessionState.connected)
                 TextButton.icon(
