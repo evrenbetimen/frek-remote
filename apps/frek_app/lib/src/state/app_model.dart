@@ -302,6 +302,7 @@ class AppModel extends ChangeNotifier {
   int _keyframeRequests = 0;
   bool _sawKeyframe = false;
   bool _disposed = false;
+  bool _keyboardOnStage = true;
   List<RemoteDisplay> _displays = const <RemoteDisplay>[];
   int? _selectedDisplay;
   DisplaySwitch? _displaySwitch;
@@ -372,6 +373,17 @@ class AppModel extends ChangeNotifier {
       false => 'Uzak bilgisayar kontrolü kapatmış',
       null => 'Uzak bilgisayarın kontrol izni bekleniyor',
     };
+  }
+
+  /// Whether the shell's keyboard belongs to the stage (and therefore to the
+  /// remote) or to the panel chrome. Key and text events are only forwarded in
+  /// the first case, so what the stage claims and what is sent cannot disagree.
+  bool get keyboardOnStage => _keyboardOnStage;
+
+  void setKeyboardOnStage(bool onStage) {
+    if (_keyboardOnStage == onStage) return;
+    _keyboardOnStage = onStage;
+    notifyListeners();
   }
 
   int get inputForwarded => _inputForwarded;
@@ -1311,11 +1323,18 @@ class AppModel extends ChangeNotifier {
   /// it. Returning whether it was sent lets the UI keep its indicator honest.
   bool sendInput(Object? event) {
     if (event == null || !canForwardInput) return false;
+    // Keys and committed text belong to whichever side holds the shell's
+    // keyboard. Pointer events stay the stage's: a click on the stage is how it
+    // takes the keyboard back.
+    if (!_keyboardOnStage && _isKeyboardPayload(event)) return false;
     _send(UiCommand.viewerInput(event));
     _inputForwarded++;
     _lastInputAt = _clock();
     return true;
   }
+
+  static bool _isKeyboardPayload(Object event) =>
+      event is Map && (event.containsKey('key') || event.containsKey('text'));
 
   /// Release every key and button the remote currently holds. Sent on focus
   /// loss, on session end and when control is revoked, so nothing stays stuck.

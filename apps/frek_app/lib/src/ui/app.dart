@@ -38,6 +38,7 @@ class FrekApp extends StatefulWidget {
 
 class _FrekAppState extends State<FrekApp> {
   late final AppModel _model;
+  final StageKeyboard _keyboard = StageKeyboard();
   bool _scriptStarted = false;
   Timer? _exitTimer;
 
@@ -194,11 +195,14 @@ class _FrekAppState extends State<FrekApp> {
   Widget build(BuildContext context) {
     return AppScope(
       model: _model,
-      child: MaterialApp(
-        title: 'Frek Remote',
-        debugShowCheckedModeBanner: false,
-        theme: buildFrekTheme(),
-        home: const ShellScreen(),
+      child: StageKeyboardScope(
+        keyboard: _keyboard,
+        child: MaterialApp(
+          title: 'Frek Remote',
+          debugShowCheckedModeBanner: false,
+          theme: buildFrekTheme(),
+          home: const ShellScreen(),
+        ),
       ),
     );
   }

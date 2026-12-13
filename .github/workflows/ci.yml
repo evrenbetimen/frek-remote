@@ -40,6 +40,42 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
+  changes:
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      shell: ${{ steps.filter.outputs.shell }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            shell:
+              - 'apps/frek_app/**'
+              - '.github/workflows/ci.yml'
+
+  # The Flutter shell has its own toolchain and no other job touches it; this is
+  # the only automated check that runs its analyzer and tests.
+  shell:
+    needs: changes
+    if: needs.changes.outputs.shell == 'true'
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: apps/frek_app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.5' # keep in step with apps/frek_app/pubspec.yaml
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test
+
   desktop:
     runs-on: ubuntu-latest
     defaults:
