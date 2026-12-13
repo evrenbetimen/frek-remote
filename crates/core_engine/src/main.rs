@@ -49,6 +49,9 @@ struct Cli {
     /// Always use the TCP/WebSocket relay (for networks that block UDP).
     #[arg(long, env = "REMOTI_FORCE_RELAY")]
     force_relay: bool,
+    /// Capture system audio and send it to the viewer.
+    #[arg(long)]
+    audio: bool,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
     #[command(subcommand)]
@@ -131,6 +134,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         data_dir: cli.data_dir.clone(),
         ephemeral_identity: cli.ephemeral_identity,
         force_relay: cli.force_relay,
+        audio: cli.audio,
     };
     let cancel = CancellationToken::new();
     spawn_signal_handler(cancel.clone());

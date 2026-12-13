@@ -6,6 +6,7 @@
 //! hardware. Device capture and playback live behind [`crate::audio::device`].
 
 pub mod codec;
+pub mod device;
 pub mod jitter;
 pub mod pipeline;
 pub mod resample;
@@ -27,10 +28,14 @@ pub const FRAME_US: u64 = FRAME_MS as u64 * 1000;
 /// comfortably beside a video stream.
 pub const DEFAULT_BITRATE_BPS: u32 = 64_000;
 
+/// Desktop audio is captured and played as stereo.
+pub const AUDIO_CHANNELS: usize = 2;
+
 /// Upper bound on a single encoded frame; Opus never exceeds this at 48 kHz.
 pub const MAX_PACKET_BYTES: usize = 1_500;
 
 pub use codec::{AudioDecoder, AudioEncoder};
+pub use device::{DeviceError, Playback};
 pub use jitter::{JitterBuffer, Playout};
 pub use pipeline::{Packetizer, Player};
 pub use resample::Resampler;

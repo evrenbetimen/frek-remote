@@ -61,6 +61,10 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Pure-Rust Opus (encoder + decoder, no C toolchain), so every CI platform
 # builds audio without a system library.
 rusty-opus = "1.2"
+
+# Device audio I/O. Gated to the desktop targets in core_engine so Linux (CI,
+# headless servers) never links ALSA merely to compile the agent.
+cpal = "0.18"
 rav1e = { version = "0.8.1", default-features = false, features = ["threading"] }
 
 [profile.release]
