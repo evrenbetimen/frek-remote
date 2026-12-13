@@ -13,6 +13,7 @@ import 'widgets/host_panel.dart';
 import 'widgets/sidebar.dart';
 import 'widgets/stage.dart';
 import 'widgets/top_bar.dart';
+import 'widgets/transfer_panel.dart';
 
 class ShellScreen extends StatefulWidget {
   const ShellScreen({super.key});
@@ -122,6 +123,8 @@ class _ShellScreenState extends State<ShellScreen> {
                         const Expanded(child: SessionStage()),
                         const SizedBox(height: 10),
                         const SessionStrip(),
+                        const SizedBox(height: 10),
+                        const TransferPanel(),
                       ],
                     ),
                   ),
