@@ -70,6 +70,9 @@ pub struct Player {
     /// Timestamp of the newest packet decoded, so a gap is concealed in order
     /// rather than after later packets have advanced the decoder state.
     last_pts_us: Option<u64>,
+    /// Consecutive concealments, so a stalled stream resyncs instead of
+    /// synthesising audio for the whole stall.
+    conceal_run: u32,
 }
 
 impl Player {
@@ -82,6 +85,7 @@ impl Player {
             channels,
             scratch: vec![0.0; SAMPLES_PER_FRAME * channels],
             last_pts_us: None,
+            conceal_run: 0,
         })
     }
 
@@ -97,7 +101,10 @@ impl Player {
             // expensive, and pushing the packet now would leave a hole the
             // decoder has already moved past.
             if missing > MAX_CONCEAL_RUN {
-                self.last_pts_us = None;
+                // A stall, not loss: skip concealment, but keep this frame.
+                self.last_pts_us = Some(pts_us);
+                let n = self.decoder.decode(packet, &mut self.scratch)?;
+                self.jitter.push(pts_us, self.scratch[..n * self.channels].to_vec());
                 return Ok(());
             }
             {
@@ -120,6 +127,13 @@ impl Player {
     pub fn tick(&mut self, now_us: u64, out: &mut Vec<f32>) -> Result<Playout, AudioError> {
         match self.jitter.playout(now_us, out) {
             Playout::Conceal => {
+                self.conceal_run += 1;
+                if self.conceal_run > MAX_CONCEAL_RUN as u32 {
+                    // Nothing is arriving: re-prime rather than manufacture audio.
+                    self.jitter.reset();
+                    self.conceal_run = 0;
+                    return Ok(Playout::Idle);
+                }
                 let n = self.decoder.conceal(&mut self.scratch)?;
                 out.extend_from_slice(&self.scratch[..n * self.channels]);
                 Ok(Playout::Conceal)
