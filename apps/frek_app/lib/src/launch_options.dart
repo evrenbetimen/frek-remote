@@ -19,6 +19,7 @@ class LaunchOptions {
     this.capture,
     this.decodeFaultAfter,
     this.audio = false,
+    this.selectDisplay,
   });
 
   final String? agentPath;
@@ -40,6 +41,10 @@ class LaunchOptions {
   /// panel's switch (host) or the mute button (viewer) does.
   final bool audio;
 
+  /// `--select-display <id>`: once a viewer is connected, ask for that display
+  /// exactly as the picker does, so the switch state can be scripted.
+  final int? selectDisplay;
+
   /// Extra arguments for `remoti-agent` (currently just the capture backend).
   List<String> get agentArgs => [if (capture != null) ...['--capture', capture!]];
 
@@ -52,6 +57,7 @@ class LaunchOptions {
     String? capture;
     var autoHost = false;
     var audio = false;
+    int? selectDisplay;
     Duration? exitAfter;
     Duration? decodeFaultAfter;
 
@@ -85,6 +91,8 @@ class LaunchOptions {
           capture = take('--capture');
         case '--decode-fault-after':
           decodeFaultAfter = Duration(seconds: int.tryParse(take('--decode-fault-after') ?? '') ?? 0);
+        case '--select-display':
+          selectDisplay = int.tryParse(take('--select-display') ?? '');
         case '--auto-host':
           autoHost = true;
         case '--audio':
@@ -105,6 +113,7 @@ class LaunchOptions {
       capture: capture,
       decodeFaultAfter: decodeFaultAfter,
       audio: audio,
+      selectDisplay: selectDisplay,
     );
   }
 }
