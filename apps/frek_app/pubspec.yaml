@@ -9,6 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  frek_video:
+    path: packages/frek_video
 
 dev_dependencies:
   flutter_test:

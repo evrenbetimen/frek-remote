@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import '../agent/transport.dart';
+import '../agent/video_decoder.dart';
 import '../launch_options.dart';
 import '../state/app_model.dart';
 import '../state/settings.dart';
@@ -18,12 +19,14 @@ class FrekApp extends StatefulWidget {
   const FrekApp({
     required this.transportFactory,
     required this.settings,
+    this.decoderFactory,
     required this.peers,
     required this.options,
     super.key,
   });
 
   final AgentTransportFactory transportFactory;
+  final VideoDecoderFactory? decoderFactory;
   final SignalingSettings settings;
   final PeerHistory peers;
   final LaunchOptions options;
@@ -46,6 +49,7 @@ class _FrekAppState extends State<FrekApp> {
       peers: widget.peers,
       signalingUrlOverride: widget.options.signalingUrl,
       extraAgentArgs: widget.options.agentArgs,
+      decoderFactory: widget.decoderFactory,
     );
     _model.addListener(_onModelChanged);
     unawaited(_model.initialize());
@@ -59,6 +63,8 @@ class _FrekAppState extends State<FrekApp> {
   }
 
   String _lastSnapshot = '';
+  DateTime? _sessionStartedAt;
+  bool _faultInjected = false;
 
   /// Mirrors every state change into the log (so a scripted run is auditable)
   /// and applies the dev switches once the agent is on the signaling server.
@@ -66,6 +72,7 @@ class _FrekAppState extends State<FrekApp> {
   void _onModelChanged() {
     final host = _model.host;
     final session = _model.session;
+    final sessionState = session?.state.name ?? 'none';
     final snapshot = [
       'agent=${_model.agentState.name}',
       'signaling=${_model.signalingConnected}',
@@ -79,10 +86,23 @@ class _FrekAppState extends State<FrekApp> {
       'bitrate=${_model.linkStats.bitrateBps}',
       'fps=${_model.linkStats.fps}',
       'frames=${_model.stream.frames}',
+      'decoded=${_model.decodedFrames}',
+      'texture=${_model.videoTextureId ?? '-'}',
+      'kf=${_model.keyframeRequests}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
     debugPrint('[selfcheck] $snapshot');
+
+    final faultAfter = widget.options.decodeFaultAfter;
+    if (faultAfter != null && !_faultInjected && sessionState == 'connected') {
+      _sessionStartedAt ??= DateTime.now();
+      if (DateTime.now().difference(_sessionStartedAt!).inSeconds >= faultAfter.inSeconds) {
+        _faultInjected = true;
+        debugPrint('[selfcheck] injecting decode fault (debugCorruptNextFrame)');
+        unawaited(_model.debugCorruptNextFrame());
+      }
+    }
 
     if (_scriptStarted || !_model.signalingConnected) return;
     _scriptStarted = true;

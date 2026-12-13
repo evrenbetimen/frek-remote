@@ -124,6 +124,13 @@ class _StageBody extends StatelessWidget {
         accent: true,
       );
     }
+    if (live && session?.role == SessionRole.viewer && model.videoTextureId != null) {
+      return _RemoteFrame(
+        textureId: model.videoTextureId!,
+        width: model.decodedWidth,
+        height: model.decodedHeight,
+      );
+    }
     if (live && session?.role == SessionRole.viewer) {
       return _Centered(
         icon: Icons.photo_size_select_actual_outlined,
@@ -212,7 +219,12 @@ class _StageFooter extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.end,
       children: [
         if (showStream) ...[
-          MetricTile(label: 'Kare', value: '${stream.frames}'),
+          MetricTile(
+            label: 'Kare',
+            value: model.decodedFrames > 0
+                ? '${model.decodedFrames}/${stream.frames}'
+                : '${stream.frames}',
+          ),
           const SizedBox(width: 22),
           MetricTile(label: 'Veri', value: '${stream.megaBytes.toStringAsFixed(1)} MB'),
           const SizedBox(width: 22),
@@ -327,6 +339,67 @@ class SessionStrip extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+/// The painted remote screen: a Flutter texture fed by VideoToolbox.
+class _RemoteFrame extends StatelessWidget {
+  const _RemoteFrame({required this.textureId, required this.width, required this.height});
+
+  final int textureId;
+  final int width;
+  final int height;
+
+  @override
+  Widget build(BuildContext context) {
+    final aspect = width > 0 && height > 0 ? width / height : 16 / 9;
+    return Center(
+      child: AspectRatio(
+        aspectRatio: aspect,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(color: FrekColors.accent.withValues(alpha: 0.35)),
+            boxShadow: [
+              BoxShadow(color: Colors.black.withValues(alpha: 0.45), blurRadius: 18, spreadRadius: 2),
+            ],
+          ),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(8),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Texture(textureId: textureId),
+                Positioned(
+                  left: 10,
+                  bottom: 10,
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: FrekColors.ink.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Dot(color: FrekColors.accent, size: 6),
+                          const SizedBox(width: 6),
+                          Text(
+                            'VideoToolbox · NV12 · ${width}x$height',
+                            style: monoStyle.copyWith(fontSize: 10, color: FrekColors.text),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
