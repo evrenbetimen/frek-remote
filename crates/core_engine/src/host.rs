@@ -295,6 +295,9 @@ async fn stream_loop(
     let initial = controller.current();
     let params = StreamParams::new(initial.bitrate_bps, initial.fps);
     let (frames_tx, mut frames_rx) = mpsc::channel(stream::OUTPUT_QUEUE);
+    // One origin for the whole session: audio and video share it so the viewer
+    // can line them up without guessing.
+    let session_origin = Instant::now();
     let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, ctx.audio)
         .map_err(|e| SessionError::Capture(e.to_string()))?;
 
@@ -305,7 +308,7 @@ async fn stream_loop(
     if ctx.audio {
         match audio_chunks {
             Some(chunks) => {
-                spawn_audio_sender(ctx.ui.clone(), link.sender.clone(), chunks);
+                spawn_audio_sender(ctx.ui.clone(), link.sender.clone(), chunks, session_origin);
                 ctx.ui.event(UiEvent::Audio { enabled: true, reason: None });
             }
             None => {
@@ -441,7 +444,7 @@ async fn stream_loop(
 
 /// Encodes captured audio and hands packets to the link from a dedicated
 /// thread: capture callbacks must never wait on the QUIC send path.
-fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::device::AudioChunks) {
+fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::device::AudioChunks, origin: Instant) {
     let spawned = std::thread::Builder::new().name("audio-send".into()).spawn(move || {
         let mut packetizer = match audio::Packetizer::new(audio::SAMPLE_RATE, audio::AUDIO_CHANNELS, 0) {
             Ok(p) => p,
@@ -468,7 +471,10 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
                 warn!(error = %e, "audio encode failed");
                 continue;
             }
-            for (_, pts_us, data) in packets.drain(..) {
+            for (_, _, data) in packets.drain(..) {
+                // Stamp from the session origin, not the packetizer's own
+                // counter, so audio and video carry the same timeline.
+                let pts_us = origin.elapsed().as_micros() as u64;
                 window.1 += 1;
                 window.2 += data.len();
                 let frame = AudioFrame { seq, pts_us, data: Bytes(data) };
