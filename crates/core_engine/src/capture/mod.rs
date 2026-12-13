@@ -87,7 +87,9 @@ pub fn open_display(
 
 #[cfg(windows)]
 fn open_native(_audio: bool, display: Option<u32>) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
-    Ok(Box::new(dxgi::DxgiCapturer::new(display.unwrap_or(0) as u32)?))
+    // DXGI addresses adapters by output index rather than a display id; the
+    // selection is passed through as-is and defaults to the first output.
+    Ok(Box::new(dxgi::DxgiCapturer::new(display.unwrap_or(0))?))
 }
 
 #[cfg(target_os = "macos")]
