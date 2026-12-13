@@ -182,6 +182,9 @@ class AppModel extends ChangeNotifier {
   bool _screenPermission = false;
   bool _inputPermission = false;
   bool _permissionsKnown = false;
+  bool? _audioEnabled;
+  bool _audioCapturing = false;
+  String? _audioReason;
   HostPhase _hostPhase = HostPhase.off;
   HostInfo? _host;
   SessionInfo? _viewerSession;
@@ -221,6 +224,15 @@ class AppModel extends ChangeNotifier {
   bool get screenPermission => _screenPermission;
   bool get inputPermission => _inputPermission;
   bool get permissionsKnown => _permissionsKnown;
+
+  /// Null until the agent says anything about audio: a switch position never
+  /// means sound is flowing.
+  bool? get audioEnabled => _audioEnabled;
+
+  /// True while the agent is actually moving audio, measured by it.
+  bool get audioCapturing => _audioCapturing;
+
+  String? get audioReason => _audioReason;
   HostPhase get hostPhase => _hostPhase;
   HostInfo? get host => _host;
   bool get allowControl => _allowControl;
@@ -374,6 +386,27 @@ class AppModel extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Asks the agent to start or stop sending system audio from this host. The
+  /// switch renders the agent's own state, so nothing changes here until it
+  /// reports back.
+  void setHostAudio(bool enabled) {
+    if (!hosting) return;
+    _send(UiCommand.hostSetAudio(enabled: enabled));
+    _note(
+      enabled ? 'Ses paylaşımı istendi…' : 'Ses paylaşımı kapatılması istendi…',
+      ActivityKind.info,
+    );
+    notifyListeners();
+  }
+
+  /// Mutes or unmutes the audio the remote host sends to this viewer.
+  void setViewerAudio(bool enabled) {
+    if (_viewerSession?.state != SessionState.connected) return;
+    _send(UiCommand.viewerSetAudio(enabled: enabled));
+    _note(enabled ? 'Uzak ses açılıyor…' : 'Uzak ses sessize alınıyor…', ActivityKind.info);
+    notifyListeners();
+  }
+
   void requestPermissions() {
     _send(UiCommand.permissionsRequest());
     _note(
@@ -485,6 +518,9 @@ class AppModel extends ChangeNotifier {
         _host = null;
         _hostSession = null;
         _stream = StreamStats.empty;
+        _audioEnabled = null;
+        _audioCapturing = false;
+        _audioReason = null;
         _note('Erişim kapatıldı', ActivityKind.info);
       case SessionEvent(:final role, :final state, :final peer, :final transport, :final reason):
         _applySession(role: role, state: state, peer: peer, transport: transport, reason: reason);
@@ -511,6 +547,18 @@ class AppModel extends ChangeNotifier {
         _note(
           'İzinler · Ekran Kaydı ${screen ? 'açık' : 'kapalı'} · Erişilebilirlik ${input ? 'açık' : 'kapalı'}',
           screen && input ? ActivityKind.good : ActivityKind.warn,
+        );
+      case AudioEvent(:final enabled, :final capturing, :final reason):
+        final changed = _audioEnabled != enabled || _audioCapturing != capturing;
+        _audioEnabled = enabled;
+        _audioCapturing = capturing;
+        _audioReason = reason;
+        _note(
+          enabled
+              ? (capturing ? 'Ses akışı açık · paketler geliyor' : 'Ses açık · paket bekleniyor')
+              : 'Ses akışı kapalı${reason != null ? ' · $reason' : ''}',
+          enabled ? ActivityKind.good : ActivityKind.info,
+          quiet: !changed,
         );
       case ErrorEvent(:final code, :final message):
         _errors.insert(0, AppError(_clock(), code, message));
@@ -746,6 +794,9 @@ class AppModel extends ChangeNotifier {
     _signalingDeviceId = null;
     _signalingProblem = null;
     _permissionsKnown = false;
+    _audioEnabled = null;
+    _audioCapturing = false;
+    _audioReason = null;
     _linkStats = LinkStats.empty;
     _stream = StreamStats.empty;
     _sawKeyframe = false;

@@ -83,6 +83,36 @@ class HostPanel extends StatelessWidget {
               style: const TextStyle(fontSize: 11, color: FrekColors.textMuted),
             ),
           ),
+          const SizedBox(height: 2),
+          SwitchListTile.adaptive(
+            // The agent owns this state: the switch shows what it reported and
+            // never claims audio the agent has not confirmed.
+            value: model.audioEnabled ?? false,
+            onChanged: model.hosting ? model.setHostAudio : null,
+            contentPadding: EdgeInsets.zero,
+            dense: true,
+            title: const Text('Sistem sesini paylaş', style: TextStyle(fontSize: 12.5)),
+            subtitle: Text(
+              !model.hosting
+                  ? 'Erişim açıkken kullanılabilir.'
+                  : switch (model.audioEnabled) {
+                      true =>
+                        model.audioCapturing
+                            ? 'Ses gönderiliyor (ajan doğruladı).'
+                            : 'Ses açık; yakalama bekleniyor.',
+                      false =>
+                        'Ses akışı yok${model.audioReason != null ? ' · ${model.audioReason}' : ''}',
+                      null => 'Ajan ses durumunu bildirmedi.',
+                    },
+              style: const TextStyle(fontSize: 11, color: FrekColors.textMuted),
+            ),
+          ),
+          const SizedBox(height: 2),
+          Text(
+            'Ses yakalama ScreenCaptureKit ister (macOS 12.3+). Windows\'ta sistem sesi '
+            'yakalama henüz yazılmadı, o yüzden ses orada kapalı görünür.',
+            style: const TextStyle(fontSize: 10.5, color: FrekColors.textMuted, height: 1.35),
+          ),
           const SizedBox(height: 6),
           _PermissionRow(
             label: 'Ekran Kaydı',

@@ -11,7 +11,7 @@ use remoti_proto::peer::{Answer, Capabilities, PeerSignal, VideoCodec};
 use remoti_proto::signaling::{ClientMessage, DeviceId, SessionId};
 use remoti_proto::wire::{AudioFrame, WireMessage};
 use ring::rand::{SecureRandom as _, SystemRandom};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -36,6 +36,8 @@ const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 #[derive(Debug)]
 pub enum ViewerCommand {
     Input(InputEvent),
+    /// Mute or unmute playback without ending the session.
+    SetAudio { enabled: bool },
     RequestKeyframe,
     Report { frames_dropped: u32, decode_queue: u16 },
     Disconnect,
@@ -54,8 +56,10 @@ pub struct ViewerContext {
     pub force_relay: bool,
     /// Codecs the UI can decode, offered to the host.
     pub codecs: Vec<VideoCodec>,
-    /// Play audio the host sends. Off by default.
+    /// Start with playback enabled. Off by default.
     pub audio: bool,
+    /// Live mute switch from the shell (`viewer.setAudio`).
+    pub audio_enabled: watch::Receiver<bool>,
     pub cancel: CancellationToken,
 }
 
@@ -304,7 +308,16 @@ async fn stream_loop(
     let mut ping = interval(Duration::from_secs(1));
     let mut reports = interval(Duration::from_millis(500));
     let mut nonce = 0u64;
-    let audio_tx = if ctx.audio { spawn_audio_player(ctx.ui.clone(), ctx.cancel.clone()) } else { None };
+    // Playback is created on demand: a viewer that never asked for audio must
+    // not open an output device, and a mute in the middle of a session must not
+    // destroy the player's timeline.
+    let mut audio_enabled = *ctx.audio_enabled.borrow();
+    let mut audio_enabled_rx = ctx.audio_enabled.clone();
+    let mut audio_tx: Option<mpsc::Sender<AudioFrame>> = None;
+    let mut audio_trouble: Option<String> = None;
+    let mut audio_last_packet: Option<Instant> = None;
+    let mut audio_reported = (audio_enabled, false, None::<String>);
+    ctx.ui.event(UiEvent::Audio { enabled: audio_enabled, capturing: false, reason: None });
     let mut bytes_window = 0u64;
     let mut frames_window = 0u32;
     let mut window_start = Instant::now();
@@ -331,9 +344,25 @@ async fn stream_loop(
                 last_rx = Instant::now();
                 match msg {
                     WireMessage::AudioFrame(f) => {
+                        if !audio_enabled {
+                            continue;
+                        }
+                        if audio_tx.is_none() {
+                            match spawn_audio_player(ctx.ui.clone(), ctx.cancel.clone()) {
+                                Ok(tx) => {
+                                    audio_tx = Some(tx);
+                                    audio_trouble = None;
+                                }
+                                Err(e) => {
+                                    audio_enabled = false;
+                                    audio_trouble = Some(e);
+                                }
+                            }
+                        }
                         // Dropped rather than queued when the player is behind:
                         // late audio is worse than silence.
                         if let Some(tx) = &audio_tx {
+                            audio_last_packet = Some(Instant::now());
                             let _ = tx.try_send(f);
                         }
                     }
@@ -386,7 +415,26 @@ async fn stream_loop(
                     other => debug!(?other, "unexpected message from host"),
                 }
             }
+            changed = audio_enabled_rx.changed() => {
+                if changed.is_err() {
+                    continue;
+                }
+                audio_enabled = *audio_enabled_rx.borrow_and_update();
+                if !audio_enabled {
+                    // Dropping the sender ends the playout task, so muting is
+                    // silent immediately instead of draining a buffer.
+                    audio_tx = None;
+                    audio_last_packet = None;
+                }
+            }
             cmd = commands.recv() => match cmd {
+                Some(ViewerCommand::SetAudio { enabled }) => {
+                    audio_enabled = enabled;
+                    if !enabled {
+                        audio_tx = None;
+                        audio_last_packet = None;
+                    }
+                }
                 Some(ViewerCommand::Input(ev)) => {
                     if link.sender.send(&WireMessage::Input(ev)).await.is_err() {
                         break StreamEnd::PathLost("send failed".into());
@@ -430,6 +478,18 @@ async fn stream_loop(
                 window_start = Instant::now();
             }
             _ = reports.tick() => {
+                // Report audio from what arrived, not from the switch, so a
+                // silent stream never reads as "playing".
+                let capturing = audio_last_packet.is_some_and(|t| t.elapsed() < Duration::from_millis(1500));
+                let state = (audio_enabled, capturing, audio_trouble.clone());
+                if state != audio_reported {
+                    audio_reported = state.clone();
+                    ctx.ui.event(UiEvent::Audio {
+                        enabled: state.0,
+                        capturing: state.1,
+                        reason: state.2,
+                    });
+                }
                 let msg = WireMessage::ReceiverReport {
                     highest_seq: highest_seq.unwrap_or(0),
                     frames_dropped: std::mem::take(&mut report.0) + std::mem::take(&mut ui_drops),
@@ -454,25 +514,21 @@ async fn stream_loop(
 
 /// Decodes incoming audio and writes it to the default output device on a
 /// 20 ms clock. Returns the channel the receive loop feeds.
-fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sender<AudioFrame>> {
+fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Result<mpsc::Sender<AudioFrame>, String> {
     let playback = match crate::audio::device::playback(audio::AUDIO_CHANNELS) {
         Ok(p) => p,
         Err(e) => {
             warn!(error = %e, "audio playback unavailable");
-            ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
-            return None;
+            return Err(e.to_string());
         }
     };
     let mut player = match audio::Player::new(audio::AUDIO_CHANNELS, 3, 8) {
         Ok(p) => p,
-        Err(e) => {
-            ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
-            return None;
-        }
+        Err(e) => return Err(e.to_string()),
     };
 
     let (tx, mut rx) = mpsc::channel::<AudioFrame>(16);
-    ui.event(UiEvent::Audio { enabled: true, reason: None });
+    let _ = &ui;
     tokio::spawn(async move {
         let start = Instant::now();
         // Host clock minus local clock, fixed at the first packet so playout
@@ -530,5 +586,5 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sen
             }
         }
     });
-    Some(tx)
+    Ok(tx)
 }

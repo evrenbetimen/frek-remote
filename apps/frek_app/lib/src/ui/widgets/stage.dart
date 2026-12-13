@@ -298,6 +298,41 @@ class SessionStrip extends StatelessWidget {
               ),
               const SizedBox(width: 10),
               if (transport != null) Pill(label: linkKindLabel(transport)),
+              if (session?.role == SessionRole.viewer) ...[
+                const SizedBox(width: 6),
+                Tooltip(
+                  message: switch (model.audioEnabled) {
+                    true =>
+                      model.audioCapturing
+                          ? 'Uzak sesten paketler geliyor'
+                          : 'Ses açık; henüz paket gelmedi',
+                    false => 'Ses akışı yok${model.audioReason != null ? ' · ${model.audioReason}' : ''}',
+                    null => 'Ajan ses durumu bildirmedi',
+                  },
+                  child: Pill(
+                    label: model.audioEnabled == true
+                        ? (model.audioCapturing ? 'SES · AKIYOR' : 'SES · AÇIK')
+                        : model.audioEnabled == false
+                        ? 'SES · KAPALI'
+                        : 'SES · —',
+                    color: model.audioEnabled == true
+                        ? (model.audioCapturing ? FrekColors.accent : FrekColors.warning)
+                        : FrekColors.textMuted,
+                  ),
+                ),
+                IconButton(
+                  tooltip: model.audioEnabled == true ? 'Sesi kapat' : 'Sesi aç',
+                  iconSize: 15,
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(
+                    model.audioEnabled == true ? Icons.volume_up : Icons.volume_off,
+                    color: FrekColors.textMuted,
+                  ),
+                  onPressed: session?.state == SessionState.connected
+                      ? () => model.setViewerAudio(model.audioEnabled != true)
+                      : null,
+                ),
+              ],
               const Spacer(),
               if (session?.role == SessionRole.viewer && session?.state == SessionState.connected)
                 TextButton.icon(
