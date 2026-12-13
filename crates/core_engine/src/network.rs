@@ -1056,6 +1056,53 @@ mod tests {
         drop(idle);
     }
 
+    /// Stress harness: a blackholed candidate in front of the real one must not
+    /// eat the dial budget. Ignored by default; run with
+    /// `cargo test -p remoti-core --lib stress_dial -- --ignored --nocapture`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "stress harness; run explicitly"]
+    async fn stress_dial_survives_a_blackholed_candidate() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rounds: usize = std::env::var("STRESS_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(20);
+        let mut failures = 0usize;
+        let mut worst = Duration::ZERO;
+        for round in 0..rounds {
+            let host_sockets = bind_udp(0).await.unwrap();
+            let host_port = host_sockets.v4.as_ref().unwrap().local_addr().unwrap().port();
+            let cert = HostCertificate::generate().unwrap();
+            let host = QuicHost::new(host_sockets, &cert, &[]).unwrap();
+            let accept = tokio::spawn(async move { host.accept(Duration::from_secs(8)).await });
+
+            // A bound socket that never answers: packets vanish with no ICMP.
+            let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let decoy = blackhole.local_addr().unwrap();
+
+            let targets = [
+                Candidate { addr: decoy, kind: CandidateKind::Host },
+                Candidate {
+                    addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host_port),
+                    kind: CandidateKind::Host,
+                },
+            ];
+            let started = Instant::now();
+            let linked = timeout(
+                Duration::from_secs(8),
+                connect_viewer(bind_udp(0).await.unwrap(), &targets, cert.sha256, Duration::from_secs(8)),
+            )
+            .await;
+            let ok = matches!(linked, Ok(Ok(_)));
+            if !ok {
+                failures += 1;
+            }
+            worst = worst.max(started.elapsed());
+            let _ = accept.await;
+            drop(blackhole);
+            println!("stress round {round}: ok={ok} elapsed={:?}", started.elapsed());
+        }
+        println!("stress: {failures} failures of {rounds}, worst {:?}", worst);
+        assert_eq!(failures, 0, "{failures} of {rounds} dials failed with a blackholed candidate present");
+    }
+
     /// The real shape: the host punches at the viewer's advertised candidates
     /// while the viewer dials. Every other test passes an empty list here, so
     /// this is the only one that exercises punching on both sides. Loopback, so
