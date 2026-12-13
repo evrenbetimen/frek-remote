@@ -19,6 +19,11 @@ import 'settings.dart';
 
 enum HostPhase { off, opening, live }
 
+/// Why an `Erişime aç` that never reached live gave up. `agentRestarted` and
+/// `agentError` mean the request went to a process that was not there to take
+/// it; `noAnswer` means the agent took it and never said anything back.
+enum HostOpeningFailure { none, noAnswer, agentRestarted, agentError }
+
 /// What the last "can this machine really capture?" check found. `unsupported`
 /// is the honest answer for an agent that does not answer the probe: the shell
 /// then says capture can only be proven by a real viewer.
@@ -281,6 +286,14 @@ class AppModel extends ChangeNotifier {
   final Map<SessionRole, bool> _audioCapturing = <SessionRole, bool>{};
   final Map<SessionRole, String?> _audioReason = <SessionRole, String?>{};
   HostPhase _hostPhase = HostPhase.off;
+  /// An agent that dies or restarts while `host.start` is in flight never sees
+  /// the command, and nothing used to say so: the panel sat on `Erişim
+  /// açılıyor…` forever.
+  static const Duration hostOpeningBudget = Duration(seconds: 8);
+  HostOpeningFailure _hostOpeningFailure = HostOpeningFailure.none;
+  String? _hostOpeningError;
+  Timer? _hostOpeningTimer;
+  bool _agentRestartedWhileOpening = false;
   HostInfo? _host;
   SessionInfo? _viewerSession;
   SessionInfo? _hostSession;
@@ -352,6 +365,11 @@ class AppModel extends ChangeNotifier {
   String? audioReasonFor(SessionRole role) => _audioReason[role];
 
   HostPhase get hostPhase => _hostPhase;
+
+  HostOpeningFailure get hostOpeningFailure => _hostOpeningFailure;
+
+  /// The agent's own words when it answered `host.start` with an error.
+  String? get hostOpeningError => _hostOpeningError;
   HostInfo? get host => _host;
   bool get allowControl => _allowControl;
   /// The session the stage should narrate: an active viewer session wins
@@ -579,15 +597,54 @@ class AppModel extends ChangeNotifier {
     if (!agentReady) return;
     _capturePermissionLost = false;
     _captureLossSource = null;
+    _hostOpeningFailure = HostOpeningFailure.none;
+    _hostOpeningError = null;
+    _agentRestartedWhileOpening = false;
     _hostPhase = HostPhase.opening;
     _note('Erişim açılıyor…', ActivityKind.info);
     _send(UiCommand.hostStart(allowControl: _allowControl));
+    _hostOpeningTimer?.cancel();
+    _hostOpeningTimer = Timer(hostOpeningBudget, _onHostOpeningExpired);
     notifyListeners();
   }
 
   void stopHosting() {
+    _closeOpening();
     _send(UiCommand.hostStop());
     _note('Erişim kapatılıyor…', ActivityKind.warn);
+    notifyListeners();
+  }
+
+  void _closeOpening() {
+    _hostOpeningTimer?.cancel();
+    _hostOpeningTimer = null;
+    _hostOpeningFailure = HostOpeningFailure.none;
+    _hostOpeningError = null;
+    _agentRestartedWhileOpening = false;
+  }
+
+  void _onHostOpeningExpired() {
+    _hostOpeningTimer = null;
+    if (_hostPhase != HostPhase.opening) return;
+    _hostPhase = HostPhase.off;
+    _host = null;
+    final error = _hostOpeningError;
+    if (_agentRestartedWhileOpening) {
+      _hostOpeningFailure = HostOpeningFailure.agentRestarted;
+      _note(
+        'Erişim açılamadı · ajan açılırken yeniden başladı, istek kayboldu',
+        ActivityKind.error,
+      );
+    } else if (error != null) {
+      _hostOpeningFailure = HostOpeningFailure.agentError;
+      _note('Erişim açılamadı · $error', ActivityKind.error);
+    } else {
+      _hostOpeningFailure = HostOpeningFailure.noAnswer;
+      _note(
+        'Erişim açılamadı · ajan ${hostOpeningBudget.inSeconds} saniye içinde yanıt vermedi',
+        ActivityKind.error,
+      );
+    }
     notifyListeners();
   }
 
@@ -827,6 +884,7 @@ class AppModel extends ChangeNotifier {
 
   Future<void> shutdown() async {
     _captureProbeTimer?.cancel();
+    _hostOpeningTimer?.cancel();
     _reportTimer?.cancel();
     _reportTimer = null;
     _send(UiCommand.shutdown());
@@ -838,9 +896,24 @@ class AppModel extends ChangeNotifier {
   void _onTransportState(AgentTransportState state) {
     _agentState = state;
     if (state == AgentTransportState.restarting || state == AgentTransportState.failed) {
+      final wasOpening = _hostPhase == HostPhase.opening;
       // The replacement process starts with no host and no session and emits no
       // `ended` events for the old ones, so drop that state here.
       _resetSessionState();
+      // A request in flight belongs to the process that just went away; waiting
+      // out the budget would only make the user stare at a spinner.
+      if (wasOpening) {
+        _hostOpeningTimer?.cancel();
+        _hostOpeningTimer = null;
+        _hostOpeningFailure = HostOpeningFailure.agentRestarted;
+        _hostOpeningError = null;
+        _note(
+          state == AgentTransportState.restarting
+              ? 'Erişim açılamadı · ajan açılırken yeniden başladı, istek kayboldu'
+              : 'Erişim açılamadı · ajan açılırken durdu, istek kayboldu',
+          ActivityKind.error,
+        );
+      }
       _note(
         state == AgentTransportState.restarting
             ? 'Ajan yeniden başlatılıyor; oturumlar kapatıldı'
@@ -869,6 +942,7 @@ class AppModel extends ChangeNotifier {
           connected ? ActivityKind.good : ActivityKind.warn,
         );
       case HostReadyEvent(:final deviceId, :final password):
+        _closeOpening();
         _hostPhase = HostPhase.live;
         final host = _host;
         if (host == null) {
@@ -880,6 +954,7 @@ class AppModel extends ChangeNotifier {
         }
         _note('Erişime açık · şifre $password', ActivityKind.good);
       case HostStoppedEvent():
+        _closeOpening();
         _hostPhase = HostPhase.off;
         _host = null;
         _hostSession = null;
@@ -1015,6 +1090,7 @@ class AppModel extends ChangeNotifier {
         if (_errors.length > 20) _errors.removeLast();
         _note('Hata [$code] $message', ActivityKind.error);
         if (code == 'capture_permission') _markCaptureLost(message, CaptureLossSource.event);
+        if (_hostPhase == HostPhase.opening) _hostOpeningError = '$code: $message';
         if (code == 'invalid_device_id' || code == 'invalid_password') {
           _viewerSession = _viewerSession?.copyWith(state: SessionState.ended, reason: message);
         }
