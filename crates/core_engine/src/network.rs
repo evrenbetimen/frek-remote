@@ -65,6 +65,9 @@ const PUNCH_DURATION: Duration = Duration::from_secs(4);
 const DIAL_STAGGER: Duration = Duration::from_millis(250);
 /// Pause before re-dialing every candidate that has already failed once.
 const DIAL_RETRY: Duration = Duration::from_millis(120);
+/// Budget for one candidate's handshake. A peer that is up answers in well
+/// under this; one that is not must not hold the whole dial window.
+const DIAL_ATTEMPT: Duration = Duration::from_millis(1500);
 const STATS_INTERVAL: Duration = Duration::from_millis(250);
 const PUNCH_PAYLOAD: &[u8] = b"RMTI";
 /// Peer-supplied candidates are unauthenticated until key confirmation, so the
@@ -101,7 +104,14 @@ pub enum NetworkError {
     Connect(#[from] quinn::ConnectError),
     #[error("quic connection: {0}")]
     Connection(#[from] quinn::ConnectionError),
-    #[error("no candidate answered within the deadline")]
+    /// Every candidate was dialled and each attempt hit its own deadline.
+    #[error("direct dial timed out after {attempts} attempts (last: {last})")]
+    DialTimeout { attempts: usize, last: String },
+    /// The peer answered, but refused or tore down the connection.
+    #[error("direct dial refused after {attempts} attempts (last: {last})")]
+    DialRefused { attempts: usize, last: String },
+    /// There was nothing to dial at all.
+    #[error("no dialable candidate")]
     Unreachable,
 }
 
@@ -643,6 +653,10 @@ pub async fn connect_viewer(
 
     let race = async {
         let deadline = Instant::now() + wait;
+        let started = Instant::now();
+        let mut attempts_made = 0usize;
+        let mut last_error = String::from("no attempt was made");
+        let mut last_was_timeout = false;
         loop {
             let mut attempts = FuturesUnordered::new();
             // Happy eyeballs: each candidate is dialed a stagger interval after
@@ -659,24 +673,46 @@ pub async fn connect_viewer(
                     if !delay.is_zero() {
                         sleep(delay).await;
                     }
+                    let at = Instant::now();
                     let result = match endpoint.connect(addr, SERVER_NAME) {
-                        Ok(connecting) => connecting.await.map_err(|e| e.to_string()),
-                        Err(e) => Err(e.to_string()),
+                        Ok(connecting) => match timeout(DIAL_ATTEMPT, connecting).await {
+                            Ok(Ok(conn)) => Ok(conn),
+                            Ok(Err(e)) => Err((classify(&e), e.to_string())),
+                            Err(_) => Err((DialKind::Timeout, format!("no handshake within {DIAL_ATTEMPT:?}"))),
+                        },
+                        Err(e) => Err((DialKind::Refused, e.to_string())),
                     };
-                    (addr, result, endpoint)
+                    (addr, result, endpoint, at.elapsed())
                 });
             }
-            while let Some((addr, result, endpoint)) = attempts.next().await {
+            while let Some((addr, result, endpoint, elapsed)) = attempts.next().await {
+                attempts_made += 1;
                 match result {
                     Ok(conn) => return Ok((conn, endpoint)),
-                    Err(e) => debug!(%addr, error = %e, "candidate failed"),
+                    Err((kind, e)) => {
+                        debug!(%addr, ?kind, elapsed_ms = elapsed.as_millis(), error = %e, "dial attempt failed");
+                        last_was_timeout = kind == DialKind::Timeout;
+                        last_error = format!("{addr}: {e}");
+                    }
                 }
             }
             // Every candidate failed once. The peer may still be bringing its
             // endpoint up, so keep trying until the deadline instead of falling
             // straight through to the relay.
             if Instant::now() + DIAL_RETRY >= deadline {
-                return Err(NetworkError::Unreachable);
+                warn!(
+                    attempts = attempts_made,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    budget_ms = wait.as_millis(),
+                    candidates = dialable.len(),
+                    last_error,
+                    "direct dial exhausted"
+                );
+                return Err(if last_was_timeout {
+                    NetworkError::DialTimeout { attempts: attempts_made, last: last_error }
+                } else {
+                    NetworkError::DialRefused { attempts: attempts_made, last: last_error }
+                });
             }
             sleep(DIAL_RETRY).await;
         }
@@ -704,6 +740,21 @@ enum AudioLink {
     Open,
     /// The host accepts the stream the viewer opened.
     Accept,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialKind {
+    Timeout,
+    Refused,
+}
+
+/// A handshake that ran out of time is a different failure from one the peer
+/// rejected, and the two want different responses.
+fn classify(e: &quinn::ConnectionError) -> DialKind {
+    match e {
+        quinn::ConnectionError::TimedOut | quinn::ConnectionError::Reset => DialKind::Timeout,
+        _ => DialKind::Refused,
+    }
 }
 
 /// Accepts the viewer's streams in whichever order they arrive: the control
