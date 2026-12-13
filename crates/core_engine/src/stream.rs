@@ -15,6 +15,7 @@ use remoti_proto::peer::VideoCodec;
 use tokio::sync::mpsc;
 use tracing::{info, warn};
 
+use crate::audio::device::AudioChunks;
 use crate::capture::{self, CaptureBackend, CaptureError, CaptureStatus};
 use crate::encoder;
 use crate::frame::{DeltaTracker, Frame};
@@ -58,13 +59,18 @@ pub fn spawn(
     codec: VideoCodec,
     params: Arc<StreamParams>,
     out: mpsc::Sender<StreamOutput>,
-) -> std::io::Result<JoinHandle<()>> {
-    std::thread::Builder::new().name("remoti-capture".into()).spawn(move || {
-        if let Err(msg) = pipeline(backend, codec, &params, &out) {
+    audio: bool,
+) -> std::io::Result<(JoinHandle<()>, Option<AudioChunks>)> {
+    // The capturer owns the audio stream, so the pipeline thread hands its
+    // receiver back once capture is open.
+    let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new().name("remoti-capture".into()).spawn(move || {
+        if let Err(msg) = pipeline(backend, codec, &params, &out, audio, audio_tx) {
             warn!(error = %msg, "capture pipeline stopped");
             let _ = out.blocking_send(StreamOutput::Fatal(msg));
         }
-    })
+    })?;
+    Ok((handle, audio_rx.recv_timeout(std::time::Duration::from_secs(5)).ok().flatten()))
 }
 
 fn pipeline(
@@ -72,8 +78,11 @@ fn pipeline(
     codec: VideoCodec,
     params: &StreamParams,
     out: &mpsc::Sender<StreamOutput>,
+    audio: bool,
+    audio_tx: std::sync::mpsc::SyncSender<Option<AudioChunks>>,
 ) -> Result<(), String> {
-    let mut capturer = capture::open(backend).map_err(|e| e.to_string())?;
+    let mut capturer = capture::open_with(backend, audio).map_err(|e| e.to_string())?;
+    let _ = audio_tx.send(capturer.take_audio());
     let mut encoder =
         encoder::create(codec, params.bitrate_bps.load(Ordering::Relaxed), params.fps.load(Ordering::Relaxed))
             .map_err(|e| e.to_string())?;
@@ -104,7 +113,7 @@ fn pipeline(
                 // Desktop switch / resolution change: rebuild the capturer.
                 warn!("capture access lost; reopening");
                 std::thread::sleep(Duration::from_millis(200));
-                capturer = capture::open(backend).map_err(|e| e.to_string())?;
+                capturer = capture::open_with(backend, audio).map_err(|e| e.to_string())?;
                 tracker.reset();
                 params.request_keyframe();
                 continue;

@@ -41,6 +41,12 @@ pub enum CaptureStatus {
 }
 
 pub trait ScreenCapturer: Send {
+    /// Audio captured alongside the screen, when the backend can produce it.
+    /// Taken once: a session owns the stream for its lifetime.
+    fn take_audio(&mut self) -> Option<crate::audio::device::AudioChunks> {
+        None
+    }
+
     /// Native resolution of the captured display.
     fn size(&self) -> (u32, u32);
 
@@ -58,25 +64,30 @@ pub enum CaptureBackend {
 
 /// Opens the primary display.
 pub fn open(backend: CaptureBackend) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+    open_with(backend, false)
+}
+
+/// Opens the primary display, attaching system audio when `audio` is set.
+pub fn open_with(backend: CaptureBackend, audio: bool) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     match backend {
         CaptureBackend::Synthetic => Ok(Box::new(SyntheticCapturer::new(1280, 720))),
-        CaptureBackend::Auto => open_native(),
+        CaptureBackend::Auto => open_native(audio),
     }
 }
 
 #[cfg(windows)]
-fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+fn open_native(_audio: bool) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     Ok(Box::new(dxgi::DxgiCapturer::new(0)?))
 }
 
 #[cfg(target_os = "macos")]
-fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+fn open_native(audio: bool) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     if !macos::preflight_permission() {
         return Err(CaptureError::PermissionDenied(
             "grant Screen Recording to Frek Remote in System Settings > Privacy & Security",
         ));
     }
-    match sck::SckCapturer::new() {
+    match sck::SckCapturer::new_with_audio(audio) {
         Ok(c) => Ok(Box::new(c)),
         Err(e) => {
             tracing::warn!(error = %e, "ScreenCaptureKit unavailable; using CoreGraphics capture");
@@ -86,7 +97,7 @@ fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn open_native() -> Result<Box<dyn ScreenCapturer>, CaptureError> {
+fn open_native(_audio: bool) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     Err(CaptureError::Unsupported)
 }
 
