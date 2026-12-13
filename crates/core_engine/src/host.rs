@@ -52,6 +52,8 @@ pub struct HostContext {
     pub audio: bool,
     pub audio_enabled: watch::Receiver<bool>,
     pub allow_control: watch::Receiver<bool>,
+    /// Display to capture; `None` means the primary one.
+    pub display: watch::Receiver<Option<u32>>,
     pub cancel: CancellationToken,
 }
 
@@ -306,7 +308,7 @@ async fn stream_loop(
     let now = Instant::now();
     let mut controller = RateController::new(ctx.rate, now);
     let initial = controller.current();
-    let params = StreamParams::new(initial.bitrate_bps, initial.fps);
+    let mut params = StreamParams::new(initial.bitrate_bps, initial.fps);
     let (frames_tx, mut frames_rx) = mpsc::channel(stream::OUTPUT_QUEUE);
     // One origin for the whole session: audio and video share it so the viewer
     // can line them up without guessing.
@@ -314,7 +316,8 @@ async fn stream_loop(
     // Audio is attached whenever the capture backend supports it, because
     // ScreenCaptureKit has to be configured before the stream starts; the
     // switch below decides whether any of it leaves the machine.
-    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, true)
+    let mut display = crate::capture::resolve_display(ctx.display.borrow().to_owned());
+    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, true, display)
         .map_err(|e| SessionError::Capture(e.to_string()))?;
 
     link.sender.send(&WireMessage::ControlPermission { allowed: initially_allowed }).await?;
@@ -364,9 +367,40 @@ async fn stream_loop(
     let mut sent_bytes = 0u64;
     let session_start = Instant::now();
 
+    let mut display_rx = ctx.display.clone();
     let result: Result<(), SessionError> = loop {
         tokio::select! {
             _ = ctx.cancel.cancelled() => break Ok(()),
+            // Switching display restarts capture: a different resolution means a
+            // new encoder, and the viewer needs a keyframe before it can decode
+            // the first frame of the new stream.
+            _ = display_rx.changed() => {
+                let wanted = crate::capture::resolve_display(display_rx.borrow().to_owned());
+                if wanted == display {
+                    continue;
+                }
+                info!(?wanted, "switching captured display");
+                params.stop.store(true, Ordering::Relaxed);
+                params = StreamParams::new(
+                    params.bitrate_bps.load(Ordering::Relaxed),
+                    params.fps.load(Ordering::Relaxed),
+                );
+                let (tx, rx) = mpsc::channel(stream::OUTPUT_QUEUE);
+                match stream::spawn(ctx.capture, codec, params.clone(), tx, true, wanted) {
+                    Ok(_) => {
+                        frames_rx = rx;
+                        display = wanted;
+                        params.request_keyframe();
+                        ctx.ui.event(UiEvent::Displays {
+                            displays: display_list(),
+                            selected: wanted.unwrap_or_default(),
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "could not open the selected display; keeping the current one");
+                    }
+                }
+            }
             out = frames_rx.recv() => match out {
                 Some(StreamOutput::Frame { pts_us, keyframe, data }) => {
                     sent_bytes += data.len() as u64;
@@ -601,4 +635,18 @@ fn spawn_audio_sender(
     if let Err(e) = spawned {
         warn!(error = %e, "could not start the audio thread");
     }
+}
+
+/// The display list in the shape the UI event expects.
+fn display_list() -> Vec<crate::ipc::DisplayInfo> {
+    crate::capture::list_displays()
+        .into_iter()
+        .map(|d| crate::ipc::DisplayInfo {
+            id: d.id,
+            name: d.name,
+            width: d.width,
+            height: d.height,
+            primary: d.primary,
+        })
+        .collect()
 }
