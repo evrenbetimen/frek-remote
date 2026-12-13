@@ -50,6 +50,7 @@ struct HostState {
     password: String,
     failures: u32,
     allow_control: watch::Sender<bool>,
+    audio: watch::Sender<bool>,
     active: Option<ActiveHostSession>,
     cancel: CancellationToken,
 }
@@ -62,6 +63,7 @@ struct ActiveHostSession {
 
 struct ViewerState {
     commands: mpsc::Sender<ViewerCommand>,
+    audio: watch::Sender<bool>,
     cancel: CancellationToken,
 }
 
@@ -149,8 +151,19 @@ impl Agent {
                     h.allow_control.send_replace(allowed);
                 }
             }
+            UiCommand::HostSetAudio { enabled } => {
+                if let Some(h) = &self.host {
+                    h.audio.send_replace(enabled);
+                }
+            }
+            UiCommand::ViewerSetAudio { enabled } => {
+                if let Some(v) = &self.viewer {
+                    v.audio.send_replace(enabled);
+                }
+            }
             UiCommand::ViewerConnect { device_id, password, codecs } => self.start_viewer(device_id, password, codecs),
             UiCommand::ViewerDisconnect => self.stop_viewer(),
+            UiCommand::ViewerSetAudio { enabled } => self.to_viewer(ViewerCommand::SetAudio { enabled }),
             UiCommand::ViewerInput { event } => self.to_viewer(ViewerCommand::Input(event)),
             UiCommand::ViewerRequestKeyframe => self.to_viewer(ViewerCommand::RequestKeyframe),
             UiCommand::ViewerReport { frames_dropped, decode_queue } => {
@@ -196,11 +209,13 @@ impl Agent {
         }
         let Some(password) = self.new_password() else { return };
         let (allow_tx, _) = watch::channel(allow_control);
+        let (audio_tx, _) = watch::channel(self.cfg.audio);
         self.ui.event(UiEvent::HostReady { device_id: self.device_id.to_string(), password: password.clone() });
         self.host = Some(HostState {
             password,
             failures: 0,
             allow_control: allow_tx,
+            audio: audio_tx,
             active: None,
             cancel: CancellationToken::new(),
         });
@@ -234,6 +249,7 @@ impl Agent {
             return self.error("invalid_password", "password is empty");
         }
         let (tx, rx) = mpsc::channel(256);
+        let (audio_tx, audio_rx) = watch::channel(self.cfg.audio);
         let cancel = CancellationToken::new();
         let ctx = ViewerContext {
             viewer_id: self.device_id.clone(),
@@ -246,11 +262,12 @@ impl Agent {
             udp_port: 0,
             force_relay: self.cfg.force_relay,
             audio: self.cfg.audio,
+            audio_enabled: audio_rx,
             codecs,
             cancel: cancel.clone(),
         };
         tokio::spawn(viewer::run(ctx, rx));
-        self.viewer = Some(ViewerState { commands: tx, cancel });
+        self.viewer = Some(ViewerState { commands: tx, audio: audio_tx, cancel });
     }
 
     fn stop_viewer(&mut self) {
@@ -360,6 +377,7 @@ impl Agent {
             codec: self.cfg.codec,
             rate: self.cfg.rate,
             audio: self.cfg.audio,
+            audio_enabled: h.audio.subscribe(),
             allow_control: h.allow_control.subscribe(),
             cancel: cancel.clone(),
         };

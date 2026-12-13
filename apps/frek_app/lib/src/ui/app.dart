@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../agent/protocol.dart';
 import '../agent/transport.dart';
 import '../agent/video_decoder.dart';
 import '../launch_options.dart';
@@ -65,6 +66,7 @@ class _FrekAppState extends State<FrekApp> {
   String _lastSnapshot = '';
   DateTime? _sessionStartedAt;
   bool _faultInjected = false;
+  bool _audioRequested = false;
 
   /// Mirrors every state change into the log (so a scripted run is auditable)
   /// and applies the dev switches once the agent is on the signaling server.
@@ -89,6 +91,8 @@ class _FrekAppState extends State<FrekApp> {
       'decoded=${_model.decodedFrames}',
       'texture=${_model.videoTextureId ?? '-'}',
       'kf=${_model.keyframeRequests}',
+      'audio=${_model.audioEnabled ?? '-'}/${_model.audioCapturing ? 'live' : 'idle'}',
+      if (_model.audioReason != null) 'audioReason=${_model.audioReason}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
@@ -101,6 +105,19 @@ class _FrekAppState extends State<FrekApp> {
         _faultInjected = true;
         debugPrint('[selfcheck] injecting decode fault (debugCorruptNextFrame)');
         unawaited(_model.debugCorruptNextFrame());
+      }
+    }
+
+    // `--audio` does exactly what the panel's switch (or the viewer's mute
+    // button) does, once a session exists.
+    if (widget.options.audio && !_audioRequested) {
+      if (_model.hostPhase == HostPhase.live) {
+        _audioRequested = true;
+        _model.setHostAudio(true);
+      } else if (_model.session?.role == SessionRole.viewer &&
+          _model.session?.state == SessionState.connected) {
+        _audioRequested = true;
+        _model.setViewerAudio(true);
       }
     }
 
