@@ -38,6 +38,9 @@ pub enum UiCommand {
     HostRotatePassword,
     #[serde(rename = "host.setControl")]
     HostSetControl { allowed: bool },
+    /// Turn system-audio sending on or off for a live host session.
+    #[serde(rename = "host.setAudio")]
+    HostSetAudio { enabled: bool },
     #[serde(rename = "viewer.connect")]
     ViewerConnect {
         #[serde(rename = "deviceId")]
@@ -51,6 +54,9 @@ pub enum UiCommand {
     ViewerDisconnect,
     #[serde(rename = "viewer.input")]
     ViewerInput { event: InputEvent },
+    /// Mute or unmute this viewer's audio playback.
+    #[serde(rename = "viewer.setAudio")]
+    ViewerSetAudio { enabled: bool },
     #[serde(rename = "viewer.requestKeyframe")]
     ViewerRequestKeyframe,
     #[serde(rename = "viewer.report")]
@@ -138,7 +144,14 @@ pub enum UiEvent {
     /// session so the UI never has to guess.
     #[serde(rename = "audio")]
     Audio {
+        /// Which side of the session is reporting: a machine can host and view
+        /// at the same time, and the two controls must not overwrite each other.
+        role: SessionRole,
         enabled: bool,
+        /// Whether audio is moving right now: capture handing over chunks on
+        /// the host, packets arriving on the viewer. A switch position alone
+        /// never sets this, so a UI cannot claim sound that is not flowing.
+        capturing: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

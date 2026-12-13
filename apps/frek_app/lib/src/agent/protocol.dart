@@ -95,6 +95,13 @@ sealed class UiEvent {
           loss: _double(json['loss']) ?? 0,
           transport: linkKindFrom(_string(json['transport'])),
         );
+      case 'audio':
+        return AudioEvent(
+          role: sessionRoleFrom(_string(json['role'])) ?? SessionRole.viewer,
+          enabled: json['enabled'] == true,
+          capturing: json['capturing'] == true,
+          reason: _string(json['reason']),
+        );
       case 'permissions':
         return PermissionsEvent(
           screen: json['screen'] == true,
@@ -199,6 +206,24 @@ class PermissionsEvent extends UiEvent {
   final bool input;
 }
 
+/// Whether audio is really flowing. Only the agent can say: [enabled] is its own
+/// switch, [capturing] is measured from the packets or chunks it is moving.
+class AudioEvent extends UiEvent {
+  const AudioEvent({
+    required this.role,
+    required this.enabled,
+    required this.capturing,
+    this.reason,
+  });
+
+  /// A machine can host and view at once, so each side reports separately and
+  /// never overwrites the other's control.
+  final SessionRole role;
+  final bool enabled;
+  final bool capturing;
+  final String? reason;
+}
+
 class ErrorEvent extends UiEvent {
   const ErrorEvent({required this.code, required this.message});
 
@@ -222,6 +247,12 @@ abstract final class UiCommand {
     'allowed': allowed,
   };
 
+  /// Turns system-audio sending on or off for the live host session.
+  static Map<String, Object?> hostSetAudio({required bool enabled}) => {
+    'type': 'host.setAudio',
+    'enabled': enabled,
+  };
+
   /// [codecs] are the wire names the shell can decode today: `h264`, `h265`,
   /// `av1`. The agent picks the first one the host also supports.
   static Map<String, Object?> viewerConnect({
@@ -231,6 +262,12 @@ abstract final class UiCommand {
   }) => {'type': 'viewer.connect', 'deviceId': deviceId, 'password': password, 'codecs': codecs};
 
   static Map<String, Object?> viewerDisconnect() => {'type': 'viewer.disconnect'};
+
+  /// Mutes or unmutes this viewer's audio playback.
+  static Map<String, Object?> viewerSetAudio({required bool enabled}) => {
+    'type': 'viewer.setAudio',
+    'enabled': enabled,
+  };
 
   static Map<String, Object?> viewerRequestKeyframe() => {'type': 'viewer.requestKeyframe'};
 
