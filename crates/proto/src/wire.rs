@@ -17,6 +17,18 @@ pub struct VideoFrame {
     pub data: Bytes,
 }
 
+/// One Opus packet. Audio rides its own QUIC stream, so a peer that predates
+/// audio never subscribes to it and is unaffected.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AudioFrame {
+    pub seq: u64,
+    /// Capture timestamp in microseconds since session start (host clock), the
+    /// same clock as [`VideoFrame::pts_us`].
+    pub pts_us: u64,
+    /// Opus packet (20 ms at 48 kHz).
+    pub data: Bytes,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WireMessage {
     /// First record on every transport: proves both sides derived the same
@@ -55,6 +67,9 @@ pub enum WireMessage {
     Bye {
         reason: String,
     },
+    /// Audio rides its own QUIC stream. Appended last so no existing variant
+    /// tag moves: postcard encodes variants by position.
+    AudioFrame(AudioFrame),
 }
 
 impl WireMessage {
@@ -62,6 +77,7 @@ impl WireMessage {
     pub fn channel(&self) -> Channel {
         match self {
             WireMessage::VideoFrame(_) => Channel::Video,
+            WireMessage::AudioFrame(_) => Channel::Audio,
             _ => Channel::Control,
         }
     }
@@ -72,4 +88,32 @@ impl WireMessage {
 pub enum Channel {
     Control = 1,
     Video = 2,
+    Audio = 3,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tag(msg: &WireMessage) -> u8 {
+        crate::encode_binary(msg).unwrap()[0]
+    }
+
+    /// Postcard encodes enum variants by position, so a variant may only ever be
+    /// appended. Pinning the tags stops a well-meaning insert from silently
+    /// renumbering every message after it.
+    #[test]
+    fn variant_tags_are_append_only() {
+        assert_eq!(tag(&WireMessage::Confirm { tag: Bytes(vec![0]) }), 0);
+        assert_eq!(tag(&WireMessage::StreamConfig { codec: VideoCodec::H264, width: 1, height: 1, fps: 1 }), 1);
+        assert_eq!(
+            tag(&WireMessage::VideoFrame(VideoFrame { seq: 0, pts_us: 0, keyframe: false, data: Bytes(vec![]) })),
+            2
+        );
+        assert_eq!(tag(&WireMessage::Input(InputEvent::MouseMove { x: 0.0, y: 0.0 })), 3);
+        assert_eq!(tag(&WireMessage::KeyframeRequest), 4);
+        assert_eq!(tag(&WireMessage::Bye { reason: String::new() }), 9);
+        // New messages go after every existing one.
+        assert_eq!(tag(&WireMessage::AudioFrame(AudioFrame { seq: 0, pts_us: 0, data: Bytes(vec![]) })), 10);
+    }
 }

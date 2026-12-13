@@ -10,13 +10,14 @@ use remoti_proto::encode_binary;
 use remoti_proto::input::InputEvent;
 use remoti_proto::peer::{Offer, PeerSignal, RejectReason, VideoCodec};
 use remoti_proto::signaling::{ClientMessage, DeviceId, SessionId};
-use remoti_proto::wire::{VideoFrame, WireMessage};
+use remoti_proto::wire::{AudioFrame, VideoFrame, WireMessage};
 use ring::rand::SystemRandom;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{interval, timeout};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::audio;
 use crate::capture::CaptureBackend;
 use crate::congestion::{RateConfig, RateController, RateSample};
 use crate::encoder::{self, CodecPreference};
@@ -28,7 +29,7 @@ use crate::relay;
 use crate::router::{Route, SessionInbox};
 use crate::signaling::SignalingSender;
 use crate::stream::{self, StreamOutput, StreamParams};
-use crate::transport::{LinkError, LinkKind, SecureLink, VideoSend};
+use crate::transport::{LinkError, LinkKind, SecureLink, SecureSender, VideoSend};
 
 const QUIC_WAIT: Duration = Duration::from_secs(8);
 const RELAY_WAIT: Duration = Duration::from_secs(12);
@@ -46,6 +47,8 @@ pub struct HostContext {
     pub capture: CaptureBackend,
     pub codec: CodecPreference,
     pub rate: RateConfig,
+    /// Capture system audio alongside video.
+    pub audio: bool,
     pub allow_control: watch::Receiver<bool>,
     pub cancel: CancellationToken,
 }
@@ -292,10 +295,35 @@ async fn stream_loop(
     let initial = controller.current();
     let params = StreamParams::new(initial.bitrate_bps, initial.fps);
     let (frames_tx, mut frames_rx) = mpsc::channel(stream::OUTPUT_QUEUE);
-    let capture_thread = stream::spawn(ctx.capture, codec, params.clone(), frames_tx)
+    // One origin for the whole session: audio and video share it so the viewer
+    // can line them up without guessing.
+    let session_origin = Instant::now();
+    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, ctx.audio)
         .map_err(|e| SessionError::Capture(e.to_string()))?;
 
     link.sender.send(&WireMessage::ControlPermission { allowed: initially_allowed }).await?;
+
+    // Audio is announced once per session, whether or not it flows, so the UI
+    // can show a real state instead of an optimistic toggle.
+    if ctx.audio {
+        match audio_chunks {
+            Some(chunks) => {
+                spawn_audio_sender(ctx.ui.clone(), link.sender.clone(), chunks, session_origin);
+                ctx.ui.event(UiEvent::Audio { enabled: true, reason: None });
+            }
+            None => {
+                // The capture backend could not attach audio (no v6 SCK, no
+                // permission, or a platform without a backend yet).
+                warn!("audio requested but the capture backend produced none");
+                ctx.ui.event(UiEvent::Audio {
+                    enabled: false,
+                    reason: Some("audio capture is unavailable on this backend".into()),
+                });
+            }
+        }
+    } else {
+        ctx.ui.event(UiEvent::Audio { enabled: false, reason: None });
+    }
 
     let mut tick = interval(CONTROL_TICK);
     let mut seq = 0u64;
@@ -412,4 +440,68 @@ async fn stream_loop(
     }
     link.shutdown().await;
     result
+}
+
+/// Encodes captured audio and hands packets to the link from a dedicated
+/// thread: capture callbacks must never wait on the QUIC send path.
+fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::device::AudioChunks, origin: Instant) {
+    let spawned = std::thread::Builder::new().name("audio-send".into()).spawn(move || {
+        let mut packetizer = match audio::Packetizer::new(audio::SAMPLE_RATE, audio::AUDIO_CHANNELS, 0) {
+            Ok(p) => p,
+            Err(e) => {
+                ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+                return;
+            }
+        };
+        let mut packets = Vec::new();
+        let mut seq = 0u64;
+        // Where this stream sits on the session timeline: the packetizer's own
+        // spacing is preserved, just shifted onto the shared origin.
+        let base_pts_us = origin.elapsed().as_micros() as u64;
+        let mut window = (Instant::now(), 0u64, 0usize);
+        loop {
+            let chunk = match chunks.recv_timeout(Duration::from_millis(500)) {
+                Ok(Ok(chunk)) => chunk,
+                Ok(Err(e)) => {
+                    warn!(error = %e, "audio capture stopped");
+                    ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+                    return;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            if let Err(e) = packetizer.push(&chunk, &mut packets) {
+                warn!(error = %e, "audio encode failed");
+                continue;
+            }
+            for (_, pts_us, data) in packets.drain(..) {
+                // Evenly spaced by the packetizer, then shifted onto the origin
+                // that video also uses.
+                let pts_us = base_pts_us + pts_us;
+                window.1 += 1;
+                window.2 += data.len();
+                let frame = AudioFrame { seq, pts_us, data: Bytes(data) };
+                seq += 1;
+                match sender.try_send_audio(frame) {
+                    Ok(VideoSend::Queued) => {}
+                    Ok(VideoSend::Dropped) => debug!("audio queue full; frame dropped"),
+                    Err(_) => return,
+                }
+            }
+            let elapsed = window.0.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let secs = elapsed.as_secs_f64();
+                info!(
+                    packets = window.1,
+                    bytes = window.2,
+                    kbps = (window.2 as f64 * 8.0) / secs / 1000.0,
+                    "audio sent"
+                );
+                window = (Instant::now(), 0, 0);
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        warn!(error = %e, "could not start the audio thread");
+    }
 }
