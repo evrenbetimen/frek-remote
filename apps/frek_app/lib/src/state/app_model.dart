@@ -569,6 +569,17 @@ class AppModel extends ChangeNotifier {
         final revoked = _remoteControlAllowed == true && !allowed;
         _remoteControlAllowed = allowed;
         if (revoked) releaseRemoteInput();
+      case InputAvailableEvent(:final available, :final reason):
+        _hostInputUnavailable = !available;
+        if (!available) {
+          _note(
+            'Bu bilgisayar uzaktan girişi uygulayamıyor · Erişilebilirlik izni yok'
+            '${reason != null ? ' ($reason)' : ''}',
+            ActivityKind.warn,
+          );
+        } else if (_hostSession != null) {
+          _note('Uzak giriş uygulanabiliyor', ActivityKind.good);
+        }
       case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport):
         _linkStats = LinkStats(
           bitrateBps: bitrateBps,
@@ -602,13 +613,6 @@ class AppModel extends ChangeNotifier {
         _errors.insert(0, AppError(_clock(), code, message));
         if (_errors.length > 20) _errors.removeLast();
         _note('Hata [$code] $message', ActivityKind.error);
-        if (code == 'input_unavailable') {
-          // This machine is the host of some session and cannot inject input
-          // (missing Accessibility), so nothing a viewer sends will land.
-          _hostInputUnavailable = true;
-        } else if (code == 'input_restored') {
-          _hostInputUnavailable = false;
-        }
         if (code == 'invalid_device_id' || code == 'invalid_password') {
           _viewerSession = _viewerSession?.copyWith(state: SessionState.ended, reason: message);
         }
