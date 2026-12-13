@@ -22,7 +22,7 @@ use crate::capture::CaptureBackend;
 use crate::congestion::{RateConfig, RateController, RateSample};
 use crate::encoder::{self, CodecPreference};
 use crate::handshake::{self, HandshakeError};
-use crate::input::{InputInjector, InputPolicy, InputSanitizer, NullInjector, SafeEvent};
+use crate::input::{InputInjector, InputPolicy, InputSanitizer, RetryingInjector, SafeEvent};
 use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink};
 use crate::network::{self, HostCertificate};
 use crate::relay;
@@ -242,11 +242,19 @@ async fn wait_relay(route: &mut Route) -> Result<crate::transport::RawLink, Sess
     }
 }
 
-fn spawn_injector() -> (std::sync::mpsc::SyncSender<SafeEvent>, Option<String>) {
+fn spawn_injector(ui: UiSink) -> (std::sync::mpsc::SyncSender<SafeEvent>, Option<String>) {
     let (tx, rx) = std::sync::mpsc::sync_channel::<SafeEvent>(512);
     let (mut injector, err): (Box<dyn InputInjector>, Option<String>) = match crate::input::native() {
         Ok(i) => (i, None),
-        Err(e) => (Box::new(NullInjector), Some(e.to_string())),
+        Err(e) => {
+            // The permission can be granted while the session is running; keep
+            // trying and tell the UI as soon as injection starts working.
+            let ready_ui = ui.clone();
+            let on_ready: Box<dyn FnOnce() + Send> = Box::new(move || {
+                ready_ui.event(UiEvent::InputAvailable { available: true, reason: None });
+            });
+            (Box::new(RetryingInjector::new(Some(on_ready))), Some(e.to_string()))
+        }
     };
     let spawned = std::thread::Builder::new().name("remoti-input".into()).spawn(move || {
         let mut failures = 0u32;
@@ -287,9 +295,12 @@ async fn stream_loop(
     let initially_allowed = *allow.borrow_and_update();
     let mut sanitizer =
         InputSanitizer::new(InputPolicy { allow_control: initially_allowed, ..InputPolicy::default() }, Instant::now());
-    let (input_tx, input_err) = spawn_injector();
-    if let Some(msg) = input_err {
-        ctx.ui.event(UiEvent::Error { code: "input_unavailable", message: msg });
+    let (input_tx, input_err) = spawn_injector(ctx.ui.clone());
+    if let Some(reason) = input_err {
+        ctx.ui.event(UiEvent::Error { code: "input_unavailable", message: reason.clone() });
+        ctx.ui.event(UiEvent::InputAvailable { available: false, reason: Some(reason) });
+    } else {
+        ctx.ui.event(UiEvent::InputAvailable { available: true, reason: None });
     }
 
     let now = Instant::now();

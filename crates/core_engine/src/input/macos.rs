@@ -14,11 +14,56 @@ const EXTRA_INFO: i64 = 0x524D_5449;
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const std::ffi::c_void) -> bool;
+    static kAXTrustedCheckOptionPrompt: *const std::ffi::c_void;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFBooleanTrue: *const std::ffi::c_void;
+    static kCFTypeDictionaryKeyCallBacks: std::ffi::c_void;
+    static kCFTypeDictionaryValueCallBacks: std::ffi::c_void;
+    fn CFDictionaryCreate(
+        allocator: *const std::ffi::c_void,
+        keys: *const *const std::ffi::c_void,
+        values: *const *const std::ffi::c_void,
+        num_values: isize,
+        key_callbacks: *const std::ffi::c_void,
+        value_callbacks: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFRelease(value: *const std::ffi::c_void);
 }
 
 pub fn accessibility_trusted() -> bool {
     // SAFETY: no arguments; reads the TCC Accessibility decision.
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Asks macOS to show the Accessibility prompt and add this process to the
+/// list, then returns the current answer. Without this a shell cannot get the
+/// user from "missing permission" to "granted"; Electron calls the same API
+/// itself (`systemPreferences.isTrustedAccessibilityClient(true)`).
+pub fn request_accessibility() -> bool {
+    // SAFETY: both keys and values are exported CF constants that outlive the
+    // call, and the dictionary is released before returning.
+    unsafe {
+        let keys = [kAXTrustedCheckOptionPrompt];
+        let values = [kCFBooleanTrue];
+        let options = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            std::ptr::addr_of!(kCFTypeDictionaryKeyCallBacks).cast(),
+            std::ptr::addr_of!(kCFTypeDictionaryValueCallBacks).cast(),
+        );
+        if options.is_null() {
+            return accessibility_trusted();
+        }
+        let trusted = AXIsProcessTrustedWithOptions(options);
+        CFRelease(options);
+        trusted
+    }
 }
 
 pub struct CgEventInjector {

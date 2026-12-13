@@ -102,6 +102,11 @@ sealed class UiEvent {
           capturing: json['capturing'] == true,
           reason: _string(json['reason']),
         );
+      case 'input.available':
+        return InputAvailableEvent(
+          available: json['available'] == true,
+          reason: _string(json['reason']),
+        );
       case 'permissions':
         return PermissionsEvent(
           screen: json['screen'] == true,
@@ -224,6 +229,15 @@ class AudioEvent extends UiEvent {
   final String? reason;
 }
 
+/// Whether this machine's host can inject remote input at all (macOS
+/// Accessibility). Separate from the viewer's control grant.
+class InputAvailableEvent extends UiEvent {
+  const InputAvailableEvent({required this.available, this.reason});
+
+  final bool available;
+  final String? reason;
+}
+
 class ErrorEvent extends UiEvent {
   const ErrorEvent({required this.code, required this.message});
 
@@ -270,6 +284,13 @@ abstract final class UiCommand {
   };
 
   static Map<String, Object?> viewerRequestKeyframe() => {'type': 'viewer.requestKeyframe'};
+
+  /// [event] is one of the envelopes from `input.dart` (`mouseMove`,
+  /// `mouseButton`, `wheel`, `key`) or the bare `'releaseAll'` string.
+  static Map<String, Object?> viewerInput(Object event) => {
+    'type': 'viewer.input',
+    'event': event,
+  };
 
   static Map<String, Object?> viewerReport({required int framesDropped, required int decodeQueue}) => {
     'type': 'viewer.report',

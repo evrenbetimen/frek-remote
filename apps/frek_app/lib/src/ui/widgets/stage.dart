@@ -1,12 +1,15 @@
 /// The remote-framebuffer stage and the session strip under it.
 ///
-/// Decoding is not implemented in this unit, so the stage is deliberately a
-/// placeholder: it shows the real stream the agent is delivering (codec,
-/// resolution, frame and byte counters) without pretending to paint pixels.
+/// The stage paints decoded frames and is also the input surface: pointer and
+/// keyboard events are forwarded to the remote only while its host allows
+/// control, and every hold is released when the surface loses focus.
 library;
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
+import '../../agent/input.dart';
 import '../../agent/protocol.dart';
 import '../../state/app_model.dart';
 import '../app_scope.dart';
@@ -84,13 +87,21 @@ class _StageHeader extends StatelessWidget {
         if (stream.width > 0)
           Pill(label: '${stream.width}×${stream.height} · ${stream.codec}'),
         const Spacer(),
-        Text(
-          'Uzak framebuffer alanı',
-          style: TextStyle(
-            fontSize: 10.5,
-            letterSpacing: 1.6,
-            color: FrekColors.textMuted.withValues(alpha: 0.8),
-            fontWeight: FontWeight.w600,
+        if (session?.role == SessionRole.viewer && session?.state == SessionState.connected) ...[
+          _ControlPill(model: model),
+          const SizedBox(width: 10),
+        ],
+        Flexible(
+          child: Text(
+            'Uzak framebuffer alanı',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10.5,
+              letterSpacing: 1.6,
+              color: FrekColors.textMuted.withValues(alpha: 0.8),
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ],
@@ -103,6 +114,32 @@ class _StageHeader extends StatelessWidget {
     SessionState.reconnecting => 'YENİDEN BAĞLANIYOR',
     SessionState.ended => 'BİTTİ',
   };
+}
+
+/// Whether input is actually reaching the remote right now, and why not.
+class _ControlPill extends StatelessWidget {
+  const _ControlPill({required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final blocked = model.inputBlockedReason;
+    final active = blocked == null;
+    return Tooltip(
+      message: active ? 'Fare ve klavye uzak bilgisayara gidiyor' : blocked,
+      child: Pill(
+        label: active ? 'KONTROL AÇIK' : 'KONTROL KAPALI',
+        color: active ? FrekColors.accent : FrekColors.warning,
+        filled: active,
+        leading: Icon(
+          active ? Icons.mouse : Icons.mouse_outlined,
+          size: 11,
+          color: active ? FrekColors.ink : FrekColors.warning,
+        ),
+      ),
+    );
+  }
 }
 
 class _StageBody extends StatelessWidget {
@@ -126,6 +163,7 @@ class _StageBody extends StatelessWidget {
     }
     if (live && session?.role == SessionRole.viewer && model.videoTextureId != null) {
       return _RemoteFrame(
+        model: model,
         textureId: model.videoTextureId!,
         width: model.decodedWidth,
         height: model.decodedHeight,
@@ -371,6 +409,12 @@ class SessionStrip extends StatelessWidget {
               Expanded(
                 child: MetricTile(label: 'Düşen kare', value: '${model.framesDropped}'),
               ),
+              Expanded(
+                child: MetricTile(
+                  label: 'Giden olay',
+                  value: '${model.inputForwarded}',
+                ),
+              ),
             ],
           ),
         ],
@@ -379,61 +423,257 @@ class SessionStrip extends StatelessWidget {
   }
 }
 
-/// The painted remote screen: a Flutter texture fed by VideoToolbox.
-class _RemoteFrame extends StatelessWidget {
-  const _RemoteFrame({required this.textureId, required this.width, required this.height});
+/// The painted remote screen: a Flutter texture fed by VideoToolbox, plus the
+/// input path back to the host.
+class _RemoteFrame extends StatefulWidget {
+  const _RemoteFrame({
+    required this.model,
+    required this.textureId,
+    required this.width,
+    required this.height,
+  });
 
+  final AppModel model;
   final int textureId;
   final int width;
   final int height;
 
   @override
+  State<_RemoteFrame> createState() => _RemoteFrameState();
+}
+
+class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver {
+  final FocusNode _focus = FocusNode(debugLabel: 'frek-remote-input');
+  Offset? _pendingMove;
+  bool _moveScheduled = false;
+  int _heldButtons = 0;
+  bool _focused = false;
+  Size _viewport = Size.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _focus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _focus.removeListener(_onFocusChanged);
+    _focus.dispose();
+    super.dispose();
+  }
+
+  /// Leaving the app must not leave a key or button held on the remote.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state != AppLifecycleState.resumed) widget.model.releaseRemoteInput();
+  }
+
+  void _onFocusChanged() {
+    final focused = _focus.hasFocus;
+    if (focused == _focused) return;
+    if (!focused) widget.model.releaseRemoteInput();
+    setState(() => _focused = focused);
+  }
+
+  Size get _frameSize => Size(
+    widget.width > 0 ? widget.width.toDouble() : 16,
+    widget.height > 0 ? widget.height.toDouble() : 9,
+  );
+
+  Offset? _normalize(Offset local) => normalizePointer(local, _viewport, _frameSize);
+
+  /// Coalesces pointer motion to one move per frame: a 120 Hz trackpad then
+  /// stays far below the host's event budget instead of being rate-limited.
+  void _queueMove(Offset local) {
+    _pendingMove = local;
+    if (_moveScheduled) return;
+    _moveScheduled = true;
+    WidgetsBinding.instance.scheduleFrame();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _moveScheduled = false;
+      final point = _pendingMove == null ? null : _normalize(_pendingMove!);
+      _pendingMove = null;
+      if (point != null) widget.model.sendInput(mouseMoveEvent(point));
+    });
+  }
+
+  void _onPointerMove(PointerMoveEvent event) => _queueMove(event.localPosition);
+
+  void _onPointerHover(PointerHoverEvent event) => _queueMove(event.localPosition);
+
+  void _onPointerDown(PointerDownEvent event) {
+    _focus.requestFocus();
+    final point = _normalize(event.localPosition);
+    if (point != null) widget.model.sendInput(mouseMoveEvent(point));
+    final added = event.buttons & ~_heldButtons;
+    _heldButtons = event.buttons;
+    for (final bit in knownMouseButtons) {
+      if (added & bit != 0) widget.model.sendInput(mouseButtonEvent(bit, down: true));
+    }
+  }
+
+  void _onPointerUp(PointerUpEvent event) {
+    final removed = _heldButtons & ~event.buttons;
+    _heldButtons = event.buttons;
+    for (final bit in knownMouseButtons) {
+      if (removed & bit != 0) widget.model.sendInput(mouseButtonEvent(bit, down: false));
+    }
+  }
+
+  void _onPointerSignal(PointerSignalEvent event) {
+    if (event is! PointerScrollEvent) return;
+    final ratio = MediaQuery.devicePixelRatioOf(context);
+    widget.model.sendInput(
+      wheelEvent(
+        dx: wheelPixels(event.scrollDelta.dx, ratio),
+        dy: wheelPixels(event.scrollDelta.dy, ratio),
+      ),
+    );
+  }
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    final payload = switch (event) {
+      KeyDownEvent() || KeyRepeatEvent() => keyEvent(event.physicalKey, down: true),
+      KeyUpEvent() => keyEvent(event.physicalKey, down: false),
+      _ => null,
+    };
+    if (payload == null) return KeyEventResult.ignored;
+    // Not sent means the remote is not taking input, so the local shortcut
+    // keeps working instead of being swallowed for nothing.
+    return widget.model.sendInput(payload) ? KeyEventResult.handled : KeyEventResult.ignored;
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final aspect = width > 0 && height > 0 ? width / height : 16 / 9;
+    final model = widget.model;
+    final aspect = widget.width > 0 && widget.height > 0 ? widget.width / widget.height : 16 / 9;
+    final blocked = model.inputBlockedReason;
     return Center(
       child: AspectRatio(
         aspectRatio: aspect,
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(color: FrekColors.accent.withValues(alpha: 0.35)),
-            boxShadow: [
-              BoxShadow(color: Colors.black.withValues(alpha: 0.45), blurRadius: 18, spreadRadius: 2),
-            ],
-          ),
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Texture(textureId: textureId),
-                Positioned(
-                  left: 10,
-                  bottom: 10,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            _viewport = constraints.biggest;
+            return Focus(
+              focusNode: _focus,
+              onKeyEvent: _onKey,
+              child: MouseRegion(
+                cursor: blocked == null ? SystemMouseCursors.none : SystemMouseCursors.basic,
+                child: Listener(
+                  onPointerMove: _onPointerMove,
+                  onPointerHover: _onPointerHover,
+                  onPointerDown: _onPointerDown,
+                  onPointerUp: _onPointerUp,
+                  onPointerSignal: _onPointerSignal,
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      color: FrekColors.ink.withValues(alpha: 0.7),
-                      borderRadius: BorderRadius.circular(6),
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: _focused && blocked == null
+                            ? FrekColors.accent.withValues(alpha: 0.75)
+                            : FrekColors.accent.withValues(alpha: 0.35),
+                        width: _focused && blocked == null ? 1.6 : 1,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.45),
+                          blurRadius: 18,
+                          spreadRadius: 2,
+                        ),
+                      ],
                     ),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: Stack(
+                        fit: StackFit.expand,
                         children: [
-                          const Dot(color: FrekColors.accent, size: 6),
-                          const SizedBox(width: 6),
-                          Text(
-                            'VideoToolbox · NV12 · ${width}x$height',
-                            style: monoStyle.copyWith(fontSize: 10, color: FrekColors.text),
+                          Texture(textureId: widget.textureId),
+                          Positioned(
+                            left: 10,
+                            bottom: 10,
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                color: FrekColors.ink.withValues(alpha: 0.7),
+                                borderRadius: BorderRadius.circular(6),
+                              ),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Dot(color: FrekColors.accent, size: 6),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      'VideoToolbox · NV12 · ${widget.width}x${widget.height}',
+                                      style: monoStyle.copyWith(
+                                        fontSize: 10,
+                                        color: FrekColors.text,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Positioned(
+                            right: 10,
+                            top: 10,
+                            child: _InputHint(focused: _focused, blocked: blocked),
                           ),
                         ],
                       ),
                     ),
                   ),
                 ),
-              ],
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+/// Tells the user who owns the keyboard: the remote, or this window.
+class _InputHint extends StatelessWidget {
+  const _InputHint({required this.focused, required this.blocked});
+
+  final bool focused;
+  final String? blocked;
+
+  @override
+  Widget build(BuildContext context) {
+    final (icon, text, color) = blocked != null
+        ? (Icons.block, blocked!, FrekColors.warning)
+        : focused
+        ? (Icons.keyboard, 'Klavye uzakta', FrekColors.accent)
+        : (Icons.keyboard_outlined, 'Klavye için tıklayın', FrekColors.textMuted);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: FrekColors.ink.withValues(alpha: 0.78),
+        borderRadius: BorderRadius.circular(6),
+        border: Border.all(color: color.withValues(alpha: 0.5)),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 11, color: color),
+            const SizedBox(width: 5),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 190),
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 10, color: color, fontWeight: FontWeight.w600),
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );

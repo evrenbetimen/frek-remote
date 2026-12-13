@@ -93,6 +93,8 @@ class _FrekAppState extends State<FrekApp> {
       'kf=${_model.keyframeRequests}',
       'audio=${_model.audioEnabledFor(SessionRole.host) ?? '-'}/${_model.audioCapturingFor(SessionRole.host) ? 'live' : 'idle'}',
       if (_model.audioReasonFor(SessionRole.host) != null) 'audioReason=${_model.audioReasonFor(SessionRole.host)}',
+      'input=${_model.inputForwarded}',
+      'control=${_model.canForwardInput ? 'on' : 'off'}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
