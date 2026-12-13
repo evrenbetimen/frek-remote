@@ -234,6 +234,9 @@ class StdioAgentTransport implements AgentTransport {
     final process = _process;
     if (process == null) {
       _pendingBytes -= frame.length;
+      // A command sent while the agent is being replaced has no one to take it;
+      // say so instead of letting the caller believe it was delivered.
+      _log('agent is not running; dropped ${command['type']}');
       return;
     }
     _writeChain = _writeChain.then((_) async {
