@@ -173,6 +173,28 @@ mod tests {
         assert_eq!(supported(), expected);
     }
 
+    /// Opening the real output device is a manual check: CI runners have no
+    /// sound card, so this is ignored unless asked for with `--ignored`.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    #[ignore = "needs a real audio output device"]
+    fn plays_a_frame_to_the_default_device() {
+        use super::super::{SAMPLE_RATE, SAMPLES_PER_FRAME};
+        let playback = playback(2).expect("default output device");
+        let tone: Vec<f32> = (0..SAMPLES_PER_FRAME)
+            .flat_map(|i| {
+                let t = i as f32 / SAMPLE_RATE as f32;
+                let s = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.2;
+                [s, s]
+            })
+            .collect();
+        for _ in 0..25 {
+            playback.write(&tone).expect("queue a frame");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        println!("played {} ms to the default device", 25 * 20);
+    }
+
     /// On a platform without a backend every entry point reports cleanly rather
     /// than panicking, which is what the agent's failure path relies on.
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
