@@ -1,10 +1,13 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:frek_app/src/agent/frames.dart';
 import 'package:frek_app/src/agent/protocol.dart';
 import 'package:frek_app/src/agent/transport.dart';
+import 'package:frek_app/src/agent/video_decoder.dart';
 import 'package:frek_app/src/launch_options.dart';
 import 'package:frek_app/src/state/settings.dart';
 import 'package:frek_app/src/ui/app.dart';
@@ -45,6 +48,33 @@ class StubTransport implements AgentTransport {
   Future<void> close() async {}
 }
 
+class StubDecoder implements VideoDecoder {
+  final StreamController<DecoderFrameReport> framesCtrl =
+      StreamController<DecoderFrameReport>.broadcast();
+  final StreamController<String> errorsCtrl = StreamController<String>.broadcast();
+
+  @override
+  int? get textureId => 7;
+
+  @override
+  Stream<DecoderFrameReport> get frames => framesCtrl.stream;
+
+  @override
+  Stream<String> get errors => errorsCtrl.stream;
+
+  @override
+  Future<void> push(VideoFrame frame) async {}
+
+  @override
+  Future<void> corruptNextFrame() async {}
+
+  @override
+  Future<void> dispose() async {
+    await framesCtrl.close();
+    await errorsCtrl.close();
+  }
+}
+
 class MemorySettings implements SignalingSettings {
   MemorySettings([this.url = 'ws://127.0.0.1:8787/ws']);
 
@@ -77,7 +107,7 @@ void main() {
     transport = StubTransport();
   });
 
-  Future<void> pumpShell(WidgetTester tester) async {
+  Future<void> pumpShell(WidgetTester tester, {VideoDecoderFactory? decoderFactory}) async {
     // A macOS-typical window; the shell is a three-column layout.
     tester.view.physicalSize = const Size(1480, 940);
     tester.view.devicePixelRatio = 1;
@@ -85,6 +115,7 @@ void main() {
     await tester.pumpWidget(
       FrekApp(
         transportFactory: (_) => transport,
+        decoderFactory: decoderFactory,
         settings: MemorySettings(),
         peers: MemoryPeers(),
         options: const LaunchOptions(),
@@ -186,5 +217,56 @@ void main() {
     expect(find.text('2.4 Mb/s'), findsWidgets);
     expect(find.text('Direct QUIC (P2P)'), findsWidgets);
     expect(find.text('Ekranınız paylaşılıyor'), findsOneWidget);
+  });
+
+  testWidgets('a live viewer stage forwards pointer and keys only when allowed', (tester) async {
+    await pumpShell(tester, decoderFactory: ({required codec, required width, required height}) async => StubDecoder());
+    transport.emit(const ReadyEvent(version: '0.1.0', platform: 'macos'));
+    transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1920, height: 1080, fps: 30),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(Texture), findsOneWidget);
+    // Control is not granted yet, so the shell says so and sends nothing.
+    expect(find.text('KONTROL KAPALI'), findsOneWidget);
+    transport.sent.clear();
+
+    final centre = tester.getCenter(find.byType(Texture));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: centre);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(centre + const Offset(30, 10));
+    await tester.pumpAndSettle();
+    expect(transport.sent.where((c) => c['type'] == 'viewer.input'), isEmpty);
+
+    transport.emit(const ControlEvent(allowed: true));
+    await tester.pumpAndSettle();
+    expect(find.text('KONTROL AÇIK'), findsOneWidget);
+
+    await mouse.moveTo(centre + const Offset(40, 20));
+    await tester.pumpAndSettle();
+    final moves = transport.sent
+        .where((c) => c['type'] == 'viewer.input')
+        .map((c) => c['event'])
+        .toList();
+    expect(moves, isNotEmpty);
+    expect(moves.last, contains('mouseMove'));
+
+    // Clicking takes the keyboard: the remote sees a press and a release.
+    await tester.tap(find.byType(Texture));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+
+    final events = transport.sent
+        .where((c) => c['type'] == 'viewer.input')
+        .map((c) => c['event'])
+        .toList();
+    expect(events, contains(equals({'mouseButton': {'button': 'left', 'down': true}})));
+    expect(events, contains(equals({'mouseButton': {'button': 'left', 'down': false}})));
+    expect(events, contains(equals({'key': {'code': 'KeyA', 'down': true}})));
+    expect(events, contains(equals({'key': {'code': 'KeyA', 'down': false}})));
   });
 }

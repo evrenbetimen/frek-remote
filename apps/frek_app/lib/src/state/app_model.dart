@@ -11,6 +11,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 
 import '../agent/frames.dart';
+import '../agent/input.dart';
 import '../agent/protocol.dart';
 import '../agent/transport.dart';
 import '../agent/video_decoder.dart';
@@ -206,6 +207,9 @@ class AppModel extends ChangeNotifier {
   int _decoderWidth = 0;
   int _decoderHeight = 0;
   int _inFlight = 0;
+  int _inputForwarded = 0;
+  DateTime? _lastInputAt;
+  bool _hostInputUnavailable = false;
   final List<VideoFrame> _pendingFrames = <VideoFrame>[];
   int _decoderGeneration = 0;
   DateTime? _lastKeyframeRequest;
@@ -252,6 +256,34 @@ class AppModel extends ChangeNotifier {
   /// Whether the *remote* host lets this machine control it. This is separate
   /// from [allowControl], which is the policy for this machine's own host.
   bool? get remoteControlAllowed => _remoteControlAllowed;
+
+  /// The single gate for input forwarding: the UI and the sender read this so
+  /// the indicator can never disagree with what is actually sent.
+  bool get canForwardInput =>
+      !_disposed &&
+      _viewerSession?.state == SessionState.connected &&
+      _remoteControlAllowed == true;
+
+  /// Why input is not being forwarded, or null when it is.
+  String? get inputBlockedReason {
+    if (_disposed) return 'Uygulama kapandı';
+    final session = _viewerSession;
+    if (session == null || session.state != SessionState.connected) {
+      return 'Bağlantı yok';
+    }
+    return switch (_remoteControlAllowed) {
+      true => null,
+      false => 'Uzak bilgisayar kontrolü kapatmış',
+      null => 'Uzak bilgisayarın kontrol izni bekleniyor',
+    };
+  }
+
+  int get inputForwarded => _inputForwarded;
+  DateTime? get lastInputAt => _lastInputAt;
+
+  /// True when this machine's own host cannot inject input (missing
+  /// Accessibility), which is a property of the *host* side of a session.
+  bool get hostInputUnavailable => _hostInputUnavailable;
   LinkStats get linkStats => _linkStats;
   StreamStats get stream => _stream;
   List<RecentPeer> get recentPeers => _recentPeers;
@@ -381,6 +413,9 @@ class AppModel extends ChangeNotifier {
   }
 
   void disconnect() {
+    // Drop anything this machine is still holding on the remote before the
+    // link goes away; otherwise the remote keeps a stuck modifier.
+    releaseRemoteInput();
     _send(UiCommand.viewerDisconnect());
     _note('Bağlantı kesiliyor…', ActivityKind.warn);
     notifyListeners();
@@ -531,7 +566,9 @@ class AppModel extends ChangeNotifier {
       case ControlEvent(:final allowed):
         // The agent emits `control` for the viewer's session (the remote host's
         // grant), never for this machine's own hosting policy.
+        final revoked = _remoteControlAllowed == true && !allowed;
         _remoteControlAllowed = allowed;
+        if (revoked) releaseRemoteInput();
       case StatsEvent(:final bitrateBps, :final fps, :final rttMs, :final loss, :final transport):
         _linkStats = LinkStats(
           bitrateBps: bitrateBps,
@@ -565,6 +602,13 @@ class AppModel extends ChangeNotifier {
         _errors.insert(0, AppError(_clock(), code, message));
         if (_errors.length > 20) _errors.removeLast();
         _note('Hata [$code] $message', ActivityKind.error);
+        if (code == 'input_unavailable') {
+          // This machine is the host of some session and cannot inject input
+          // (missing Accessibility), so nothing a viewer sends will land.
+          _hostInputUnavailable = true;
+        } else if (code == 'input_restored') {
+          _hostInputUnavailable = false;
+        }
         if (code == 'invalid_device_id' || code == 'invalid_password') {
           _viewerSession = _viewerSession?.copyWith(state: SessionState.ended, reason: message);
         }
@@ -775,6 +819,23 @@ class AppModel extends ChangeNotifier {
     _send(UiCommand.viewerRequestKeyframe());
   }
 
+  /// Forwards one input envelope, or nothing when the session does not allow
+  /// it. Returning whether it was sent lets the UI keep its indicator honest.
+  bool sendInput(Object? event) {
+    if (event == null || !canForwardInput) return false;
+    _send(UiCommand.viewerInput(event));
+    _inputForwarded++;
+    _lastInputAt = _clock();
+    return true;
+  }
+
+  /// Release every key and button the remote currently holds. Sent on focus
+  /// loss, on session end and when control is revoked, so nothing stays stuck.
+  void releaseRemoteInput() {
+    if (_viewerSession == null) return;
+    _send(UiCommand.viewerInput(releaseAllEvent));
+  }
+
   /// Test hook: corrupt the next access unit to exercise decode recovery.
   Future<void> debugCorruptNextFrame() async {
     await _decoder?.corruptNextFrame();
@@ -786,6 +847,7 @@ class AppModel extends ChangeNotifier {
   }
 
   void _resetSessionState() {
+    releaseRemoteInput();
     _viewerSession = null;
     _hostSession = null;
     _remoteControlAllowed = null;
@@ -816,6 +878,7 @@ class AppModel extends ChangeNotifier {
   @override
   void dispose() {
     if (_disposed) return;
+    releaseRemoteInput();
     _disposed = true;
     _reportTimer?.cancel();
     for (final sub in _subscriptions) {

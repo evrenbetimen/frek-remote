@@ -271,6 +271,13 @@ abstract final class UiCommand {
 
   static Map<String, Object?> viewerRequestKeyframe() => {'type': 'viewer.requestKeyframe'};
 
+  /// [event] is one of the envelopes from `input.dart` (`mouseMove`,
+  /// `mouseButton`, `wheel`, `key`) or the bare `'releaseAll'` string.
+  static Map<String, Object?> viewerInput(Object event) => {
+    'type': 'viewer.input',
+    'event': event,
+  };
+
   static Map<String, Object?> viewerReport({required int framesDropped, required int decodeQueue}) => {
     'type': 'viewer.report',
     'framesDropped': framesDropped,
