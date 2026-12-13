@@ -144,6 +144,9 @@ pub enum UiEvent {
     /// session so the UI never has to guess.
     #[serde(rename = "audio")]
     Audio {
+        /// Which side of the session is reporting: a machine can host and view
+        /// at the same time, and the two controls must not overwrite each other.
+        role: SessionRole,
         enabled: bool,
         /// Whether audio is moving right now: capture handing over chunks on
         /// the host, packets arriving on the viewer. A switch position alone

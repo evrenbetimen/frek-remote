@@ -91,8 +91,8 @@ class _FrekAppState extends State<FrekApp> {
       'decoded=${_model.decodedFrames}',
       'texture=${_model.videoTextureId ?? '-'}',
       'kf=${_model.keyframeRequests}',
-      'audio=${_model.audioEnabled ?? '-'}/${_model.audioCapturing ? 'live' : 'idle'}',
-      if (_model.audioReason != null) 'audioReason=${_model.audioReason}',
+      'audio=${_model.audioEnabledFor(SessionRole.host) ?? '-'}/${_model.audioCapturingFor(SessionRole.host) ? 'live' : 'idle'}',
+      if (_model.audioReasonFor(SessionRole.host) != null) 'audioReason=${_model.audioReasonFor(SessionRole.host)}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;

@@ -301,35 +301,35 @@ class SessionStrip extends StatelessWidget {
               if (session?.role == SessionRole.viewer) ...[
                 const SizedBox(width: 6),
                 Tooltip(
-                  message: switch (model.audioEnabled) {
+                  message: switch (model.audioEnabledFor(SessionRole.viewer)) {
                     true =>
-                      model.audioCapturing
+                      model.audioCapturingFor(SessionRole.viewer)
                           ? 'Uzak sesten paketler geliyor'
                           : 'Ses açık; henüz paket gelmedi',
-                    false => 'Ses akışı yok${model.audioReason != null ? ' · ${model.audioReason}' : ''}',
+                    false => 'Ses akışı yok${model.audioReasonFor(SessionRole.viewer) != null ? ' · ${model.audioReasonFor(SessionRole.viewer)}' : ''}',
                     null => 'Ajan ses durumu bildirmedi',
                   },
                   child: Pill(
-                    label: model.audioEnabled == true
-                        ? (model.audioCapturing ? 'SES · AKIYOR' : 'SES · AÇIK')
-                        : model.audioEnabled == false
+                    label: model.audioEnabledFor(SessionRole.viewer) == true
+                        ? (model.audioCapturingFor(SessionRole.viewer) ? 'SES · AKIYOR' : 'SES · AÇIK')
+                        : model.audioEnabledFor(SessionRole.viewer) == false
                         ? 'SES · KAPALI'
                         : 'SES · —',
-                    color: model.audioEnabled == true
-                        ? (model.audioCapturing ? FrekColors.accent : FrekColors.warning)
+                    color: model.audioEnabledFor(SessionRole.viewer) == true
+                        ? (model.audioCapturingFor(SessionRole.viewer) ? FrekColors.accent : FrekColors.warning)
                         : FrekColors.textMuted,
                   ),
                 ),
                 IconButton(
-                  tooltip: model.audioEnabled == true ? 'Sesi kapat' : 'Sesi aç',
+                  tooltip: model.audioEnabledFor(SessionRole.viewer) == true ? 'Sesi kapat' : 'Sesi aç',
                   iconSize: 15,
                   visualDensity: VisualDensity.compact,
                   icon: Icon(
-                    model.audioEnabled == true ? Icons.volume_up : Icons.volume_off,
+                    model.audioEnabledFor(SessionRole.viewer) == true ? Icons.volume_up : Icons.volume_off,
                     color: FrekColors.textMuted,
                   ),
                   onPressed: session?.state == SessionState.connected
-                      ? () => model.setViewerAudio(model.audioEnabled != true)
+                      ? () => model.setViewerAudio(model.audioEnabledFor(SessionRole.viewer) != true)
                       : null,
                 ),
               ],

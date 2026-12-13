@@ -324,6 +324,7 @@ async fn stream_loop(
             // permission, or a platform without a backend yet).
             warn!("audio requested but the capture backend produced none");
             ctx.ui.event(UiEvent::Audio {
+                role: SessionRole::Host,
                 enabled: false,
                 capturing: false,
                 reason: Some("bu arka uçta ses yakalama yok".into()),
@@ -458,12 +459,13 @@ fn spawn_audio_sender(
     enabled: watch::Receiver<bool>,
     initially_enabled: bool,
 ) {
-    ui.event(UiEvent::Audio { enabled: initially_enabled, capturing: false, reason: None });
+    ui.event(UiEvent::Audio { role: SessionRole::Host, enabled: initially_enabled, capturing: false, reason: None });
     let spawned = std::thread::Builder::new().name("audio-send".into()).spawn(move || {
         let mut packetizer = match audio::Packetizer::new(audio::SAMPLE_RATE, audio::AUDIO_CHANNELS, 0) {
             Ok(p) => p,
             Err(e) => {
                 ui.event(UiEvent::Audio {
+                    role: SessionRole::Host,
                     enabled: false,
                     capturing: false,
                     reason: Some(e.to_string()),
@@ -489,13 +491,14 @@ fn spawn_audio_sender(
                 if !on {
                     live = false;
                 }
-                ui.event(UiEvent::Audio { enabled: on, capturing: false, reason: None });
+                ui.event(UiEvent::Audio { role: SessionRole::Host, enabled: on, capturing: false, reason: None });
             }
             let chunk = match chunks.recv_timeout(Duration::from_millis(200)) {
                 Ok(Ok(chunk)) => chunk,
                 Ok(Err(e)) => {
                     warn!(error = %e, "audio capture stopped");
                     ui.event(UiEvent::Audio {
+                        role: SessionRole::Host,
                         enabled: false,
                         capturing: false,
                         reason: Some(e.to_string()),
@@ -506,6 +509,7 @@ fn spawn_audio_sender(
                     if live && last_sent.elapsed() > Duration::from_secs(2) {
                         live = false;
                         ui.event(UiEvent::Audio {
+                            role: SessionRole::Host,
                             enabled: on,
                             capturing: false,
                             reason: Some("ses yakalama durdu".into()),
@@ -535,7 +539,12 @@ fn spawn_audio_sender(
                     Ok(VideoSend::Queued) => {
                         if !live {
                             live = true;
-                            ui.event(UiEvent::Audio { enabled: on, capturing: true, reason: None });
+                            ui.event(UiEvent::Audio {
+                                role: SessionRole::Host,
+                                enabled: on,
+                                capturing: true,
+                                reason: None,
+                            });
                         }
                     }
                     Ok(VideoSend::Dropped) => debug!("audio queue full; frame dropped"),

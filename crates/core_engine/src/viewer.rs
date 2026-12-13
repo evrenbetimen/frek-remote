@@ -37,9 +37,11 @@ const KEYFRAME_REQUEST_GAP: Duration = Duration::from_millis(500);
 pub enum ViewerCommand {
     Input(InputEvent),
     /// Mute or unmute playback without ending the session.
-    SetAudio { enabled: bool },
     RequestKeyframe,
-    Report { frames_dropped: u32, decode_queue: u16 },
+    Report {
+        frames_dropped: u32,
+        decode_queue: u16,
+    },
     Disconnect,
 }
 
@@ -317,7 +319,7 @@ async fn stream_loop(
     let mut audio_trouble: Option<String> = None;
     let mut audio_last_packet: Option<Instant> = None;
     let mut audio_reported = (audio_enabled, false, None::<String>);
-    ctx.ui.event(UiEvent::Audio { enabled: audio_enabled, capturing: false, reason: None });
+    ctx.ui.event(UiEvent::Audio { role: SessionRole::Viewer, enabled: audio_enabled, capturing: false, reason: None });
     let mut bytes_window = 0u64;
     let mut frames_window = 0u32;
     let mut window_start = Instant::now();
@@ -428,13 +430,6 @@ async fn stream_loop(
                 }
             }
             cmd = commands.recv() => match cmd {
-                Some(ViewerCommand::SetAudio { enabled }) => {
-                    audio_enabled = enabled;
-                    if !enabled {
-                        audio_tx = None;
-                        audio_last_packet = None;
-                    }
-                }
                 Some(ViewerCommand::Input(ev)) => {
                     if link.sender.send(&WireMessage::Input(ev)).await.is_err() {
                         break StreamEnd::PathLost("send failed".into());
@@ -485,6 +480,7 @@ async fn stream_loop(
                 if state != audio_reported {
                     audio_reported = state.clone();
                     ctx.ui.event(UiEvent::Audio {
+                        role: SessionRole::Viewer,
                         enabled: state.0,
                         capturing: state.1,
                         reason: state.2,
