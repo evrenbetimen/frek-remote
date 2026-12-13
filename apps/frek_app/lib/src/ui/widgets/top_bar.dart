@@ -11,9 +11,10 @@ import '../theme.dart';
 import 'common.dart';
 
 class TopBar extends StatelessWidget {
-  const TopBar({required this.onEditServer, super.key});
+  const TopBar({required this.onEditServer, required this.onPreferences, super.key});
 
   final VoidCallback onEditServer;
+  final VoidCallback onPreferences;
 
   @override
   Widget build(BuildContext context) {
@@ -87,7 +88,21 @@ class TopBar extends StatelessWidget {
                 ? FrekColors.textMuted
                 : FrekColors.warning,
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
+          IconButton(
+            onPressed: onPreferences,
+            icon: const Icon(Icons.tune, size: 18),
+            tooltip: 'Tercihler',
+            style: IconButton.styleFrom(
+              foregroundColor: FrekColors.textMuted,
+              backgroundColor: FrekColors.ink.withValues(alpha: 0.5),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(8),
+                side: const BorderSide(color: FrekColors.line),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
           IconButton(
             onPressed: onEditServer,
             icon: const Icon(Icons.dns_outlined, size: 18),

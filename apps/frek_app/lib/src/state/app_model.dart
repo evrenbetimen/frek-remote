@@ -294,6 +294,7 @@ class AppModel extends ChangeNotifier {
   String? _hostOpeningError;
   Timer? _hostOpeningTimer;
   bool _agentRestartedWhileOpening = false;
+  StreamPreferences _streamPreferences = const StreamPreferences();
   HostInfo? _host;
   SessionInfo? _viewerSession;
   SessionInfo? _hostSession;
@@ -367,6 +368,22 @@ class AppModel extends ChangeNotifier {
   HostPhase get hostPhase => _hostPhase;
 
   HostOpeningFailure get hostOpeningFailure => _hostOpeningFailure;
+
+  /// What the next agent process will be told about codec and rate.
+  StreamPreferences get streamPreferences => _streamPreferences;
+
+  /// The newest activity line, flat enough for the menu bar.
+  String get lastActivityText {
+    final entry = _activity.isEmpty ? null : _activity.last;
+    if (entry == null) return '';
+    return entry.text.replaceAll('\n', ' · ');
+  }
+
+  /// True while this machine hosts a live session (a viewer is connected).
+  bool get hostSessionLive =>
+      _hostSession?.state == SessionState.connected || _hostSession?.state == SessionState.reconnecting;
+
+  String? get hostSessionPeer => _hostSession?.peer;
 
   /// The agent's own words when it answered `host.start` with an error.
   String? get hostOpeningError => _hostOpeningError;
@@ -550,6 +567,9 @@ class AppModel extends ChangeNotifier {
 
   Future<void> initialize() async {
     _signalingUrl = _signalingUrlOverride ?? await _settings.loadSignalingUrl();
+    if (_settings case final StreamPreferenceSettings settings) {
+      _streamPreferences = await settings.loadStreamPreferences();
+    }
     _recentPeers = await _peers.load();
     _note('Yerel geçmiş yüklendi (${_recentPeers.length} cihaz)', ActivityKind.info);
     notifyListeners();
@@ -561,6 +581,7 @@ class AppModel extends ChangeNotifier {
     final transport = _transportFactory([
       '--signaling',
       _signalingUrl,
+      ..._streamPreferences.agentArgs,
       ..._extraAgentArgs,
       '--log-format',
       'text',
@@ -872,6 +893,31 @@ class AppModel extends ChangeNotifier {
         await _boot();
         return null;
     }
+  }
+
+  /// Records a new stream preference and says plainly that the agent has to be
+  /// started again for it to reach the wire: a live session keeps the codec it
+  /// negotiated.
+  Future<void> setStreamPreferences(StreamPreferences preferences) async {
+    if (preferences == _streamPreferences) return;
+    _streamPreferences = preferences;
+    if (_settings case final StreamPreferenceSettings settings) {
+      await settings.saveStreamPreferences(preferences);
+    }
+    _note(
+      'Yayın tercihi kaydedildi · kodek ${preferences.codec.name}, '
+      '${preferences.quality.bitrateKbps} kbit/s · sıradaki oturumda geçerli',
+      ActivityKind.info,
+    );
+    notifyListeners();
+  }
+
+  /// Notes that the menu bar copied the one-time password. Only a copy of the
+  /// password this shell is actually showing counts.
+  void notePasswordCopied(String password) {
+    if (!hosting || _host?.password != password) return;
+    _note('Tek kullanımlık şifre panoya kopyalandı', ActivityKind.good);
+    notifyListeners();
   }
 
   /// Replaces the agent process with a fresh one (same signaling URL).

@@ -76,12 +76,102 @@ UrlResult normalizeSignalingUrl(String input) {
   );
 }
 
+/// Host-side codec preference, forwarded to the agent as `--codec`.
+///
+/// The core also knows AV1, but the shell's decoder upstream leans on hardware
+/// H.265/H.264, so only the three the app can honestly offer are listed.
+enum StreamCodec { auto, h265, h264 }
+
+extension StreamCodecFlag on StreamCodec {
+  /// The value `remoti-agent --codec` accepts.
+  String get flag => switch (this) {
+    StreamCodec.auto => 'auto',
+    StreamCodec.h265 => 'h265',
+    StreamCodec.h264 => 'h264',
+  };
+}
+
+/// A bitrate/frame-rate ceiling for the encoder, forwarded as
+/// `--max-bitrate-kbps` and `--max-fps`. The core's own defaults are the
+/// "sharp" column, so an untouched install behaves exactly as before.
+enum StreamQuality { saver, balanced, sharp }
+
+extension StreamQualityNumbers on StreamQuality {
+  int get bitrateKbps => switch (this) {
+    StreamQuality.saver => 4000,
+    StreamQuality.balanced => 12000,
+    StreamQuality.sharp => 20000,
+  };
+
+  int get maxFps => switch (this) {
+    StreamQuality.saver => 30,
+    StreamQuality.balanced => 60,
+    StreamQuality.sharp => 60,
+  };
+}
+
+/// The stream preferences the shell persists and the agent reads at startup.
+class StreamPreferences {
+  const StreamPreferences({
+    this.codec = StreamCodec.auto,
+    this.quality = StreamQuality.sharp,
+  });
+
+  final StreamCodec codec;
+  final StreamQuality quality;
+
+  StreamPreferences copyWith({StreamCodec? codec, StreamQuality? quality}) =>
+      StreamPreferences(codec: codec ?? this.codec, quality: quality ?? this.quality);
+
+  /// Exactly the flags the next agent process gets.
+  List<String> get agentArgs => [
+    '--codec',
+    codec.flag,
+    '--max-bitrate-kbps',
+    '${quality.bitrateKbps}',
+    '--max-fps',
+    '${quality.maxFps}',
+  ];
+
+  Map<String, Object?> toJson() => {'codec': codec.name, 'quality': quality.name};
+
+  static StreamPreferences fromJson(Object? json) {
+    if (json is! Map<String, Object?>) return const StreamPreferences();
+    return StreamPreferences(
+      codec: StreamCodec.values.firstWhere(
+        (value) => value.name == json['codec'],
+        orElse: () => StreamCodec.auto,
+      ),
+      quality: StreamQuality.values.firstWhere(
+        (value) => value.name == json['quality'],
+        orElse: () => StreamQuality.sharp,
+      ),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is StreamPreferences && other.codec == codec && other.quality == quality;
+
+  @override
+  int get hashCode => Object.hash(codec, quality);
+}
+
 /// Where the signaling URL is kept. The file-backed implementation below is
 /// what the app uses; tests and future platforms can supply their own.
 abstract interface class SignalingSettings {
   Future<String> loadSignalingUrl();
 
   Future<void> saveSignalingUrl(String url);
+}
+
+/// Stream preferences, for a store that can keep more than the server URL.
+/// Kept separate so a test double that only cares about the server does not
+/// have to grow methods it never uses.
+abstract interface class StreamPreferenceSettings {
+  Future<StreamPreferences> loadStreamPreferences();
+
+  Future<void> saveStreamPreferences(StreamPreferences preferences);
 }
 
 /// Local history of peers this device connected to.
@@ -91,7 +181,7 @@ abstract interface class PeerHistory {
   Future<List<RecentPeer>> record(List<RecentPeer> peers, RecentPeer peer);
 }
 
-class SettingsStore implements SignalingSettings {
+class SettingsStore implements SignalingSettings, StreamPreferenceSettings {
   SettingsStore({required this.file, this.legacyFile});
 
   final File file;
@@ -139,9 +229,37 @@ class SettingsStore implements SignalingSettings {
 
   @override
   Future<void> saveSignalingUrl(String url) async {
+    // Rewrite the whole file only from what is already in it, so a stream
+    // preference saved earlier survives a server change.
+    final next = {...await _readMap(file) ?? const <String, Object?>{}, 'signalingUrl': url};
+    await _write(next);
+  }
+
+  @override
+  Future<StreamPreferences> loadStreamPreferences() async {
+    final own = await _readMap(file);
+    return StreamPreferences.fromJson(own?['stream']);
+  }
+
+  @override
+  Future<void> saveStreamPreferences(StreamPreferences preferences) async {
+    final next = {...await _readMap(file) ?? const <String, Object?>{}, 'stream': preferences.toJson()};
+    await _write(next);
+  }
+
+  Future<Map<String, Object?>?> _readMap(File source) async {
+    try {
+      final parsed = jsonDecode(await source.readAsString());
+      return parsed is Map<String, Object?> ? parsed : null;
+    } on Object {
+      return null;
+    }
+  }
+
+  Future<void> _write(Map<String, Object?> content) async {
     await file.parent.create(recursive: true);
     final tmp = File('${file.path}.$pid.tmp');
-    await tmp.writeAsString('${const JsonEncoder.withIndent('  ').convert({'signalingUrl': url})}\n');
+    await tmp.writeAsString('${const JsonEncoder.withIndent('  ').convert(content)}\n');
     await tmp.rename(file.path);
   }
 }
