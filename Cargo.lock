@@ -2048,6 +2048,7 @@ dependencies = [
  "cpal",
  "dispatch2",
  "futures-util",
+ "libc",
  "ml-kem",
  "objc2",
  "objc2-app-kit",

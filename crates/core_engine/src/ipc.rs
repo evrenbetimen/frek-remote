@@ -69,6 +69,15 @@ pub enum UiCommand {
         #[serde(rename = "decodeQueue")]
         decode_queue: u16,
     },
+    /// Offer a local file to the connected peer (host role).
+    #[serde(rename = "host.sendFile")]
+    HostSendFile { path: String },
+    /// Offer a local file to the host (viewer role).
+    #[serde(rename = "viewer.sendFile")]
+    ViewerSendFile { path: String },
+    /// Abandon transfer `id` in whichever role owns it.
+    #[serde(rename = "file.cancel")]
+    FileCancel { id: u64 },
     #[serde(rename = "permissions.check")]
     PermissionsCheck,
     #[serde(rename = "permissions.request")]
@@ -90,6 +99,27 @@ fn default_codecs() -> Vec<VideoCodec> {
 pub enum SessionRole {
     Host,
     Viewer,
+}
+
+/// Which way a file is moving, so a UI never shows an inbound file as sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileDirection {
+    Send,
+    Receive,
+}
+
+/// Where a transfer stands. `Rejected` is its own state because a refusal is a
+/// decision (too big, no space, wrong transport) that the user must see, not a
+/// failure to retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileState {
+    Transferring,
+    Done,
+    Cancelled,
+    Rejected,
+    Failed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -202,6 +232,23 @@ pub enum UiEvent {
     #[serde(rename = "input.available")]
     InputAvailable {
         available: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    /// One file transfer, from the first byte to its verdict. Progress events
+    /// carry `bytes`; the terminal ones (done, cancelled, rejected, failed)
+    /// carry `path` for a stored file and `reason` for everything else.
+    #[serde(rename = "file")]
+    File {
+        role: SessionRole,
+        id: u64,
+        direction: FileDirection,
+        name: String,
+        bytes: u64,
+        total: u64,
+        state: FileState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

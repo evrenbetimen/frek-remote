@@ -17,6 +17,18 @@ pub struct VideoFrame {
     pub data: Bytes,
 }
 
+/// First record on a file stream: what is being sent and how big it is. The
+/// receiver decides from this alone whether it will take the file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FileHeader {
+    /// Transfer id, unique within the session; the same id appears in progress
+    /// events and in [`WireMessage::FileCancel`].
+    pub id: u64,
+    /// Sanitised basename the receiver will write.
+    pub name: String,
+    pub size: u64,
+}
+
 /// One Opus packet. Audio rides its own QUIC stream, so a peer that predates
 /// audio never subscribes to it and is unaffected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,6 +87,12 @@ pub enum WireMessage {
     Clipboard {
         text: String,
     },
+    /// Either side abandoning transfer `id`. Control data on purpose: the
+    /// sender is blocked inside a stream write, so a cancel that shared that
+    /// stream could never overtake the bytes it is meant to stop.
+    FileCancel {
+        id: u64,
+    },
 }
 
 impl WireMessage {
@@ -121,5 +139,6 @@ mod tests {
         // New messages go after every existing one.
         assert_eq!(tag(&WireMessage::AudioFrame(AudioFrame { seq: 0, pts_us: 0, data: Bytes(vec![]) })), 10);
         assert_eq!(tag(&WireMessage::Clipboard { text: String::new() }), 11);
+        assert_eq!(tag(&WireMessage::FileCancel { id: 1 }), 12);
     }
 }
