@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:frek_app/src/agent/frames.dart';
 import 'package:frek_app/src/agent/protocol.dart';
 import 'package:frek_app/src/agent/transport.dart';
+import 'package:frek_app/src/agent/video_decoder.dart';
 import 'package:frek_app/src/state/app_model.dart';
 import 'package:frek_app/src/state/settings.dart';
 
@@ -78,7 +79,7 @@ void main() {
   late AppModel model;
   late List<List<String>> spawnedArgs;
 
-  Future<void> boot() async {
+  Future<void> boot({VideoDecoderFactory? decoderFactory}) async {
     dir = Directory.systemTemp.createTempSync('frek-model');
     transport = FakeTransport();
     spawnedArgs = <List<String>>[];
@@ -89,6 +90,7 @@ void main() {
       },
       settings: SettingsStore(file: File('${dir.path}/settings.json')),
       peers: RecentPeersStore(file: File('${dir.path}/peers.json')),
+      decoderFactory: decoderFactory,
       clock: () => DateTime(2026, 12, 13, 1, 30),
     );
     await model.initialize();
@@ -250,4 +252,203 @@ void main() {
     expect(rejected, isNotNull);
     expect(model.signalingUrl, 'ws://127.0.0.1:8787/ws');
   });
+
+  /// Hosting with a peer already connected, which is when the display picker is
+  /// allowed to ask for a change.
+  Future<void> hostingWithPeer() async {
+    model.startHosting();
+    transport.emit(const HostReadyEvent(deviceId: '123456789', password: 'ABCD2345'));
+    transport.emit(const SessionEvent(role: SessionRole.host, state: SessionState.connected));
+    await Future<void>.delayed(Duration.zero);
+  }
+
+  const twoDisplays = DisplaysEvent(
+    displays: [
+      RemoteDisplay(id: 1, name: 'Built-in', width: 3024, height: 1964, primary: true),
+      RemoteDisplay(id: 2, name: 'DELL', width: 1920, height: 1080, primary: false),
+    ],
+    selected: 1,
+  );
+
+  group('display picker', () {
+    test('renders the agent list and follows its answer, never the request', () async {
+      await boot();
+      await hostingWithPeer();
+      transport.emit(twoDisplays);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(model.displays.map((d) => d.id), [1, 2]);
+      expect(model.selectedDisplayId, 1);
+      expect(model.selectedDisplay?.name, 'Built-in');
+      expect(model.displaySwitchNote, isNull);
+
+      model.selectDisplay(2);
+      expect(transport.sent.last, {'type': 'host.selectDisplay', 'id': 2});
+      expect(model.displaySwitch?.targetId, 2);
+      // Still on the old display until the agent says otherwise.
+      expect(model.selectedDisplayId, 1);
+
+      transport.emit(
+        const DisplaysEvent(
+          displays: [
+            RemoteDisplay(id: 1, name: 'Built-in', width: 3024, height: 1964, primary: true),
+            RemoteDisplay(id: 2, name: 'DELL', width: 1920, height: 1080, primary: false),
+          ],
+          selected: 2,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(model.displaySwitch, isNull);
+      expect(model.displaySwitchFailed, isFalse);
+      expect(model.selectedDisplayId, 2);
+      expect(model.displaySwitchNote, contains('DELL'));
+    });
+
+    test('a switch the agent did not apply says so instead of pretending', () async {
+      await boot();
+      await hostingWithPeer();
+      transport.emit(twoDisplays);
+      await Future<void>.delayed(Duration.zero);
+
+      model.selectDisplay(77);
+      transport.emit(twoDisplays);
+      await Future<void>.delayed(Duration.zero);
+
+      expect(model.displaySwitch, isNull);
+      expect(model.displaySwitchFailed, isTrue);
+      expect(model.selectedDisplayId, 1);
+      expect(model.displaySwitchNote, contains('seçilemedi'));
+      expect(model.activity.any((a) => a.text.contains('Ekran değiştirilemedi')), isTrue);
+    });
+
+    test('nothing is sent before a peer is connected', () async {
+      await boot();
+      model.startHosting();
+      transport.emit(const HostReadyEvent(deviceId: '123456789', password: 'ABCD2345'));
+      transport.emit(twoDisplays);
+      await Future<void>.delayed(Duration.zero);
+
+      model.selectDisplay(2);
+      expect(transport.sent.where((c) => c['type'] == 'host.selectDisplay'), isEmpty);
+      expect(model.displaySwitch, isNull);
+    });
+
+    test('a single display is reported as such', () async {
+      await boot();
+      await hostingWithPeer();
+      transport.emit(
+        const DisplaysEvent(
+          displays: [RemoteDisplay(id: 1, name: 'Built-in', width: 3024, height: 1964, primary: true)],
+          selected: 1,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(model.displaySwitchNote, contains('Tek etkin ekran'));
+    });
+  });
+
+  group('clipboard indicator', () {
+    test('only real transfer events move it', () async {
+      await boot();
+      model.connect(deviceId: '123456789', password: 'ABCD2345');
+      transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+      await waitFor(() => model.recentPeers.any((p) => p.deviceId == '123456789'));
+      expect(model.lastClipboard, isNull);
+
+      transport.emit(
+        const ClipboardEvent(
+          role: SessionRole.viewer,
+          direction: ClipboardDirection.received,
+          bytes: 21,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(model.lastClipboard?.direction, ClipboardDirection.received);
+      expect(model.lastClipboard?.bytes, 21);
+      expect(model.clipboardTransfers, 1);
+
+      transport.emit(
+        const ClipboardEvent(
+          role: SessionRole.viewer,
+          direction: ClipboardDirection.sent,
+          bytes: 8,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(model.lastClipboard?.direction, ClipboardDirection.sent);
+      expect(model.clipboardTransfers, 2);
+
+      // A session end clears it: the indicator never outlives the link.
+      transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.ended));
+      await Future<void>.delayed(Duration.zero);
+      expect(model.lastClipboard, isNull);
+    });
+  });
+
+  test('a mid-session reconfiguration keeps the last frame until the new one paints', () async {
+    final decoders = <SwitchDecoder>[];
+    await boot(
+      decoderFactory: ({required codec, required width, required height}) async {
+        final decoder = SwitchDecoder(textureId: 10 + decoders.length);
+        decoders.add(decoder);
+        return decoder;
+      },
+    );
+    model.connect(deviceId: '123456789', password: 'ABCD2345');
+    transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+    await waitFor(() => model.recentPeers.any((p) => p.deviceId == '123456789'));
+    transport.emit(const VideoConfigEvent(codec: 'h265', width: 1920, height: 1080, fps: 30));
+    await waitFor(() => model.videoTextureId != null);
+    expect(model.videoTextureId, 10);
+    decoders.first.report(frames: 4, width: 1920, height: 1080);
+    await Future<void>.delayed(Duration.zero);
+
+    // The host switched displays: a new configuration arrives on the same link.
+    transport.emit(const VideoConfigEvent(codec: 'h265', width: 2560, height: 1440, fps: 30));
+    await waitFor(() => decoders.length == 2);
+    expect(model.switchingStream, isTrue);
+    expect(model.videoTextureId, 10, reason: 'the last frame stays up during the switch');
+
+    decoders.last.report(frames: 1, width: 2560, height: 1440);
+    await Future<void>.delayed(Duration.zero);
+    expect(model.switchingStream, isFalse);
+    expect(model.videoTextureId, 11);
+    expect(decoders.first.disposed, isTrue);
+  });
+}
+
+class SwitchDecoder implements VideoDecoder {
+  SwitchDecoder({required int textureId}) : _textureId = textureId;
+
+  final int _textureId;
+  final StreamController<DecoderFrameReport> _frames =
+      StreamController<DecoderFrameReport>.broadcast();
+  final StreamController<String> _errors = StreamController<String>.broadcast();
+  bool disposed = false;
+
+  @override
+  int? get textureId => _textureId;
+
+  @override
+  Stream<DecoderFrameReport> get frames => _frames.stream;
+
+  @override
+  Stream<String> get errors => _errors.stream;
+
+  void report({required int frames, required int width, required int height}) => _frames.add(
+    DecoderFrameReport(frames: frames, width: width, height: height),
+  );
+
+  @override
+  Future<void> push(VideoFrame frame) async {}
+
+  @override
+  Future<void> corruptNextFrame() async {}
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+    await _frames.close();
+    await _errors.close();
+  }
 }

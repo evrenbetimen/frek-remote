@@ -162,4 +162,108 @@ void main() {
     skip: enabled ? null : 'set FREK_E2E=1 with built remoti-agent and remoti-signaling binaries',
     timeout: const Timeout(Duration(minutes: 5)),
   );
+
+  test(
+    'a live host reports its displays, answers a switch it cannot honour, and moves its clipboard',
+    () async {
+      final model = AppModel(
+        transportFactory: (args) => StdioAgentTransport(
+          binary: agentBin,
+          baseArgs: [...args, '--stun', '127.0.0.1:$stunPort', '--capture', 'synthetic'],
+        ),
+        settings: SettingsStore(file: File('${tmp.path}/settings-b.json')),
+        peers: RecentPeersStore(file: File('${tmp.path}/peers-b.json')),
+        signalingUrlOverride: wsUrl,
+      );
+      addTearDown(() async {
+        await model.shutdown();
+        model.dispose();
+      });
+
+      await model.initialize();
+      await waitFor(() => model.signalingConnected, because: 'signaling connected');
+      model.startHosting();
+      await waitFor(
+        () => model.displays.isNotEmpty,
+        because: 'displays event',
+        timeout: const Duration(seconds: 30),
+      );
+      final listed = model.displays
+          .map((d) => '${d.id}:${d.name} ${d.width}x${d.height}${d.primary ? ' primary' : ''}')
+          .join(', ');
+      // ignore: avoid_print
+      print('[proof] displays: $listed · selected=${model.selectedDisplayId}');
+
+      await waitFor(() => model.host?.password.isNotEmpty ?? false, because: 'host.ready');
+      final host = model.host!;
+      final viewer = await Process.start(agentBin, [
+        '--signaling',
+        wsUrl,
+        '--stun',
+        '127.0.0.1:$stunPort',
+        '--ephemeral-identity',
+        'connect',
+        host.deviceId,
+        '--password',
+        host.password,
+      ]);
+      viewer.stderr.listen((_) {});
+      addTearDown(viewer.kill);
+      await waitFor(
+        () => model.hostSession?.state == SessionState.connected,
+        because: 'host session connected',
+        timeout: const Duration(seconds: 90),
+      );
+
+      // A display id the agent does not have: it must answer with the display it
+      // kept, and the shell must say the switch did not happen.
+      final before = model.selectedDisplayId;
+      model.selectDisplay(999999);
+      // ignore: avoid_print
+      print(
+        '[proof] switch requested: target=999999 '
+        'pending=${model.displaySwitch?.targetId} selected=$before',
+      );
+      await waitFor(
+        () => model.displaySwitch == null,
+        because: 'the agent answered the switch',
+        timeout: const Duration(seconds: 15),
+      );
+      // ignore: avoid_print
+      print(
+        '[proof] switch answered: failed=${model.displaySwitchFailed} '
+        'selected=${model.selectedDisplayId} note=${model.displaySwitchNote}',
+      );
+      expect(model.displaySwitchFailed, isTrue);
+      expect(model.selectedDisplayId, before);
+
+      // A real copy on this machine: the host's own watcher sends it, and only
+      // the agent's event moves the indicator.
+      final marker = 'frek clipboard ${DateTime.now().millisecondsSinceEpoch}';
+      final copy = await Process.run('bash', ['-c', 'printf %s "\$0" | pbcopy', marker]);
+      expect(copy.exitCode, 0);
+      await waitFor(
+        () => model.lastClipboard != null,
+        because: 'clipboard event',
+        timeout: const Duration(seconds: 15),
+      );
+      // ignore: avoid_print
+      print(
+        '[proof] clipboard: ${model.lastClipboard!.direction.name} '
+        '${model.lastClipboard!.bytes} bytes role=${model.lastClipboard!.role.name} '
+        'transfers=${model.clipboardTransfers}',
+      );
+      // Both sides watch one pasteboard on this machine, so a copy can bounce
+      // once (sent, then the peer's value received); either way the indicator
+      // only ever moves on the agent's own event.
+      expect(model.lastClipboard!.bytes, greaterThan(0));
+      expect(
+        model.lastClipboard!.direction,
+        anyOf(ClipboardDirection.sent, ClipboardDirection.received),
+      );
+      expect(model.clipboardTransfers, greaterThan(0));
+    },
+    skip: enabled ? null : 'set FREK_E2E=1 with built remoti-agent and remoti-signaling binaries',
+    timeout: const Timeout(Duration(minutes: 5)),
+  );
 }

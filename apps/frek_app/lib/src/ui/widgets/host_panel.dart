@@ -113,6 +113,10 @@ class HostPanel extends StatelessWidget {
             'yakalama henüz yazılmadı, o yüzden ses orada kapalı görünür.',
             style: const TextStyle(fontSize: 10.5, color: FrekColors.textMuted, height: 1.35),
           ),
+          const SizedBox(height: 16),
+          _DisplayPicker(model: model),
+          const SizedBox(height: 16),
+          _ClipboardNote(model: model),
           const SizedBox(height: 6),
           if (model.hostInputUnavailable) ...[
             Text(
@@ -229,6 +233,181 @@ class HostPanel extends StatelessWidget {
       ..showSnackBar(
         SnackBar(content: Text('Kopyalandı: $value'), duration: const Duration(seconds: 2)),
       );
+  }
+}
+
+/// The host's own display list, straight from the agent's `displays` event, and
+/// which one it is capturing. A selection is a request: the list re-announces
+/// with the display that actually got opened, and that answer is what paints.
+class _DisplayPicker extends StatelessWidget {
+  const _DisplayPicker({required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final switching = model.displaySwitch;
+    final connected = model.hostSession?.state == SessionState.connected;
+    final failed = model.displaySwitchFailed;
+    final note =
+        model.displaySwitchNote ??
+        (connected
+            ? 'Değişiklik yeni akışın anahtar karesiyle ekrana yansır; o ana kadar son '
+                  'kare korunur.'
+            : 'Ekran seçimi için önce bir izleyicinin bağlanması gerekiyor.');
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Text(
+              'PAYLAŞILAN EKRAN',
+              style: TextStyle(
+                fontSize: 10.5,
+                letterSpacing: 2,
+                color: FrekColors.textMuted,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const Spacer(),
+            if (switching != null) ...[
+              const SizedBox(
+                width: 11,
+                height: 11,
+                child: CircularProgressIndicator(strokeWidth: 1.5, color: FrekColors.warning),
+              ),
+              const SizedBox(width: 6),
+              const Text(
+                'değiştiriliyor',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w600,
+                  color: FrekColors.warning,
+                ),
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 6),
+        if (model.displays.isEmpty)
+          const Text(
+            'Ajan henüz ekran listesi bildirmedi.',
+            style: TextStyle(fontSize: 11.5, color: FrekColors.textMuted),
+          )
+        else
+          for (final display in model.displays)
+            _DisplayRow(
+              display: display,
+              selected: display.id == model.selectedDisplayId,
+              onTap: connected && switching == null && display.id != model.selectedDisplayId
+                  ? () => model.selectDisplay(display.id)
+                  : null,
+            ),
+        const SizedBox(height: 6),
+        Text(
+          note,
+          style: TextStyle(
+            fontSize: 10.5,
+            height: 1.35,
+            color: failed || switching != null ? FrekColors.warning : FrekColors.textMuted,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _DisplayRow extends StatelessWidget {
+  const _DisplayRow({required this.display, required this.selected, this.onTap});
+
+  final RemoteDisplay display;
+  final bool selected;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? FrekColors.accent : FrekColors.textMuted;
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 5),
+        child: Row(
+          children: [
+            Icon(
+              selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
+              size: 15,
+              color: color,
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                display.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: selected ? FrekColors.text : FrekColors.textMuted,
+                ),
+              ),
+            ),
+            Text(
+              '${display.width}×${display.height}',
+              style: monoStyle.copyWith(fontSize: 11, color: FrekColors.textMuted),
+            ),
+            if (display.primary) ...[
+              const SizedBox(width: 6),
+              const Pill(label: 'ana'),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// What the clipboard moves, and who may push into it.
+class _ClipboardNote extends StatelessWidget {
+  const _ClipboardNote({required this.model});
+
+  final AppModel model;
+
+  @override
+  Widget build(BuildContext context) {
+    final last = model.lastClipboard;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Text(
+              'PANO',
+              style: TextStyle(
+                fontSize: 10.5,
+                letterSpacing: 2,
+                color: FrekColors.textMuted,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              last == null
+                  ? 'aktarım yok'
+                  : last.direction == ClipboardDirection.sent
+                  ? 'son aktarım: buradan gönderildi'
+                  : 'son aktarım: buraya alındı',
+              style: const TextStyle(fontSize: 11.5, color: FrekColors.textMuted),
+            ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Yalnızca metin, 32 KiB\'a kadar. Bağlanan kişi kontrol iznine sahipse panosundan '
+          'buraya metin gönderilir; bu bilgisayarın panosu her iki durumda da ona gider.',
+          style: TextStyle(fontSize: 10.5, height: 1.35, color: FrekColors.textMuted),
+        ),
+      ],
+    );
   }
 }
 
