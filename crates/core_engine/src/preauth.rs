@@ -8,24 +8,37 @@
 //! anything is a budget per source plus a ceiling on the whole machine.
 //!
 //! Three limits, all of them about work rather than about failure counting:
-//! * a source may start [`MAX_PER_SOURCE`] handshakes per [`WINDOW`];
+//! * a source may burst [`SOURCE_BURST`] handshakes and then sustain
+//!   [`SOURCE_REFILL`] one every so often;
 //! * the machine serves at most [`MAX_IN_FLIGHT`] at once;
 //! * the machine serves at most [`MAX_TOTAL_PER_WINDOW`] per [`WINDOW`], so a
 //!   crowd of minted ids cannot multiply the work available to an attacker.
+//!
+//! The per-source numbers are set by the *honest* cadence, not the attacker's.
+//! A viewer reconnecting after a network change follows the backoff ladder
+//! 0.5, 1, 2, 4, 8, 10, 10… which is about ten attempts in the first minute and
+//! one every ten seconds after that; a budget that refused that would break the
+//! very case reconnects exist for. So a source gets a burst of ten and then one
+//! every five seconds — far below what a script wants, far above what a person
+//! needs.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// How long a source's attempts are counted for.
+/// How long the machine-wide attempt count is kept for.
 pub const WINDOW: Duration = Duration::from_secs(60);
-/// Handshakes one source may start inside a window. A person reconnecting a few
-/// times after a network change fits comfortably; a script cannot guess.
-pub const MAX_PER_SOURCE: u32 = 5;
+/// Handshakes a source may start back to back: the viewer's reconnect ladder
+/// spends about ten attempts inside the first minute.
+pub const SOURCE_BURST: u32 = 10;
+/// After the burst, one handshake per this interval.
+pub const SOURCE_REFILL: Duration = Duration::from_secs(5);
 /// Simultaneous handshakes across all sources. Each one holds a socket, a QUIC
 /// endpoint and a key exchange in flight.
 pub const MAX_IN_FLIGHT: u32 = 4;
-/// Ceiling for the whole machine inside a window, however many ids ask.
-pub const MAX_TOTAL_PER_WINDOW: u32 = 30;
+/// Ceiling for the whole machine inside a window, however many ids ask. At one
+/// handshake a second of key-exchange work this is well inside what a host can
+/// absorb while still doing its real job.
+pub const MAX_TOTAL_PER_WINDOW: u32 = 60;
 /// Forget a quiet source after this, so the map cannot grow without bound.
 const FORGET_AFTER: Duration = Duration::from_secs(600);
 
@@ -65,8 +78,11 @@ pub struct Ticket {
 
 #[derive(Debug)]
 struct Source {
-    window_start: Instant,
-    attempts: u32,
+    /// Tokens left in this source's bucket.
+    tokens: f64,
+    /// When the bucket was last refilled.
+    refilled_at: Instant,
+    /// Last time this source asked for anything.
     seen: Instant,
 }
 
@@ -106,17 +122,24 @@ impl PreAuthLimiter {
         if self.total >= MAX_TOTAL_PER_WINDOW {
             return Err(Refusal::Total { retry_in: remaining(self.total_window_start, now) });
         }
-        let entry =
-            self.sources.entry(source.to_string()).or_insert(Source { window_start: now, attempts: 0, seen: now });
+        let entry = self.sources.entry(source.to_string()).or_insert(Source {
+            tokens: f64::from(SOURCE_BURST),
+            refilled_at: now,
+            seen: now,
+        });
+        // Refill before deciding, so a source that waited gets its token back.
+        let elapsed = now.duration_since(entry.refilled_at);
+        if elapsed >= SOURCE_REFILL {
+            let gained = (elapsed.as_secs_f64() / SOURCE_REFILL.as_secs_f64()).floor();
+            entry.tokens = (entry.tokens + gained).min(f64::from(SOURCE_BURST));
+            entry.refilled_at += SOURCE_REFILL * gained as u32;
+        }
         entry.seen = now;
-        if now.duration_since(entry.window_start) >= WINDOW {
-            entry.window_start = now;
-            entry.attempts = 0;
+        if entry.tokens < 1.0 {
+            let waited = now.duration_since(entry.refilled_at);
+            return Err(Refusal::Source { retry_in: SOURCE_REFILL.saturating_sub(waited) });
         }
-        if entry.attempts >= MAX_PER_SOURCE {
-            return Err(Refusal::Source { retry_in: remaining(entry.window_start, now) });
-        }
-        entry.attempts += 1;
+        entry.tokens -= 1.0;
         self.total += 1;
         self.in_flight += 1;
         Ok(Ticket { _private: () })
@@ -156,36 +179,64 @@ mod tests {
         (PreAuthLimiter::new(), Instant::now())
     }
 
+    /// The test that would have caught the regression: a viewer retrying on the
+    /// backoff ladder must never be refused, however long the outage lasts.
+    /// 0.5, 1, 2, 4, 8, 10, 10… is what `backoff_for` in the viewer produces.
     #[test]
-    fn a_person_reconnecting_is_never_blocked() {
+    fn a_viewer_retrying_at_the_backoff_cadence_is_never_refused() {
         let (mut l, t0) = limiter();
-        for i in 0..MAX_PER_SOURCE {
-            let ticket = l.admit("111222333", t0 + Duration::from_secs(u64::from(i) * 2)).expect("allowed");
-            l.release(ticket);
+        let mut at = Duration::ZERO;
+        let mut backoff = Duration::from_millis(500);
+        for attempt in 1..=60 {
+            assert!(
+                l.admit("111222333", t0 + at).is_ok(),
+                "attempt {attempt} at {at:?} was refused; the host is fighting its own user"
+            );
+            // Release immediately: a refused handshake is not in flight.
+            l.release(Ticket { _private: () });
+            at += backoff;
+            backoff = (backoff * 2).min(Duration::from_secs(10));
         }
     }
 
     #[test]
     fn a_script_is_stopped_and_told_when_to_return() {
         let (mut l, t0) = limiter();
-        for _ in 0..MAX_PER_SOURCE {
-            let t = l.admit("111222333", t0).expect("allowed");
+        for _ in 0..SOURCE_BURST {
+            let t = l.admit("111222333", t0).expect("the burst is allowed");
             l.release(t);
         }
-        match l.admit("111222333", t0 + Duration::from_secs(1)) {
+        match l.admit("111222333", t0) {
             Err(Refusal::Source { retry_in }) => {
-                assert!(retry_in <= WINDOW && retry_in > Duration::from_secs(50), "{retry_in:?}");
+                assert!(retry_in <= SOURCE_REFILL, "a source waits at most one refill, got {retry_in:?}");
             }
             other => panic!("expected a source refusal, got {other:?}"),
         }
-        // The window rolls over and the source is welcome again.
-        assert!(l.admit("111222333", t0 + WINDOW).is_ok());
+        // One refill interval and the source may try again.
+        assert!(l.admit("111222333", t0 + SOURCE_REFILL).is_ok());
+    }
+
+    #[test]
+    fn a_sustained_flood_is_cut_to_the_refill_rate() {
+        let (mut l, t0) = limiter();
+        let mut served = 0;
+        // Ten thousand attempts inside one minute: a script at full speed.
+        for i in 0..10_000u32 {
+            let at = t0 + Duration::from_millis(u64::from(i) * 6);
+            if let Ok(t) = l.admit("111222333", at) {
+                served += 1;
+                l.release(t);
+            }
+        }
+        // Twelve a minute sustained, plus the burst, is the whole budget.
+        assert!(served <= SOURCE_BURST + 12, "served {served} in a minute");
+        assert!(served >= SOURCE_BURST, "the burst must be usable");
     }
 
     #[test]
     fn one_budget_does_not_block_a_different_person() {
         let (mut l, t0) = limiter();
-        for _ in 0..MAX_PER_SOURCE {
+        for _ in 0..SOURCE_BURST {
             let t = l.admit("111222333", t0).unwrap();
             l.release(t);
         }
