@@ -227,7 +227,6 @@ async fn attempt(
         let raw = match direct {
             Ok(link) => link,
             Err(e) => {
-                eprintln!("DIAG direct QUIC failed: {e}");
                 info!(error = %e, "direct QUIC failed; requesting relay (TCP fallback)");
                 ctx.signaling
                     .send(ClientMessage::AllocateRelay { session_id: session.clone(), peer: ctx.host_id.clone() })

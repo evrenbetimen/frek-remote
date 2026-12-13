@@ -16,7 +16,7 @@ use objc2::runtime::ProtocolObject;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc2_core_audio_types::AudioBufferList;
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained};
-use objc2_core_media::{CMSampleBuffer, CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer, CMTime};
+use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
     CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -55,13 +55,17 @@ struct Slot {
     stopped: bool,
 }
 
+/// PCM chunks handed from the SCK callback to the encoder thread, or the error
+/// that stopped capture.
+type AudioSink = mpsc::SyncSender<Result<Vec<f32>, crate::audio::DeviceError>>;
+
 #[derive(Default)]
 struct Shared {
     slot: Mutex<Slot>,
     ready: Condvar,
     /// Present only when the stream was opened with audio enabled. Bounded so a
     /// stalled consumer drops audio instead of growing the buffer.
-    audio: Mutex<Option<mpsc::SyncSender<Result<Vec<f32>, crate::audio::DeviceError>>>>,
+    audio: Mutex<Option<AudioSink>>,
 }
 
 impl Shared {
@@ -161,8 +165,7 @@ unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     // buffer stays alive for the duration of the callback, so the block buffer
     // does not need to be retained separately.
     let status = unsafe {
-        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sample,
+        sample.audio_buffer_list_with_retained_block_buffer(
             &mut needed,
             std::ptr::null_mut(),
             0,
@@ -180,8 +183,7 @@ unsafe fn audio_samples(sample: &CMSampleBuffer) -> Option<Vec<f32>> {
     let list = storage.as_mut_ptr().cast::<AudioBufferList>();
     // SAFETY: `storage` holds at least `needed` bytes, as the framework reported.
     let status = unsafe {
-        CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sample,
+        sample.audio_buffer_list_with_retained_block_buffer(
             std::ptr::null_mut(),
             list,
             needed,
@@ -252,10 +254,6 @@ pub struct SckCapturer {
 unsafe impl Send for SckCapturer {}
 
 impl SckCapturer {
-    pub fn new() -> Result<Self, CaptureError> {
-        Self::new_with_audio(false)
-    }
-
     /// Opens the display, optionally with system audio attached to the same
     /// SCK stream: one capture path and one Screen Recording permission.
     pub fn new_with_audio(audio: bool) -> Result<Self, CaptureError> {
@@ -299,7 +297,7 @@ impl SckCapturer {
 
         let shared = Arc::new(Shared::default());
         let audio_rx = if audio {
-            let (tx, rx) = mpsc::sync_channel::<Result<Vec<f32>, crate::audio::DeviceError>>(16);
+            let (tx, rx): (AudioSink, _) = mpsc::sync_channel(16);
             if let Ok(mut slot) = shared.audio.lock() {
                 *slot = Some(tx);
             }
