@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::Stream;
 use futures_util::StreamExt as _;
+use futures_util::future::join_all;
 use futures_util::stream::{self, FuturesUnordered};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
@@ -52,6 +53,10 @@ const SERVER_NAME: &str = "remoti.peer";
 const MAX_RECORD: usize = MAX_MESSAGE_BYTES + RECORD_OVERHEAD;
 const STUN_TIMEOUT: Duration = Duration::from_millis(1200);
 /// Total budget for reaching STUN servers; gathering sits on the connect path.
+/// Configured STUN servers to resolve per family before capping, so an
+/// IPv4-heavy list cannot hide an IPv6 server.
+const MAX_STUN_SERVERS: usize = 8;
+
 const GATHER_TIMEOUT: Duration = Duration::from_millis(2500);
 const PUNCH_INTERVAL: Duration = Duration::from_millis(80);
 const PUNCH_DURATION: Duration = Duration::from_secs(4);
@@ -279,37 +284,57 @@ pub async fn gather_candidates(sockets: &Sockets, stun_servers: &[String], rng: 
     }
 
     // One reflexive address per family, found on the socket that family uses so
-    // QUIC later reuses the same NAT mapping.
+    // QUIC later reuses the same NAT mapping. Both families run at once: a family
+    // whose servers never answer must not spend the whole budget before the other
+    // family gets a turn.
     let deadline = Instant::now() + GATHER_TIMEOUT;
-    for (family, socket) in sockets.iter() {
-        for server in stun_servers.iter().take(3) {
-            let mut answered = false;
-            for server_addr in resolve(server).await {
-                if server_addr.is_ipv4() != (family == Family::V4) {
-                    continue;
-                }
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    return out;
-                }
-                let Some(mapped) = stun_query(socket, server_addr, left, rng).await else {
-                    debug!(%server_addr, "stun query got no answer");
-                    continue;
-                };
-                let observed = wire_addr(mapped);
-                if !out.iter().any(|c| c.addr == observed) {
-                    out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
-                }
-                answered = true;
-                break;
-            }
-            if answered {
-                break;
-            }
+    let probes: Vec<_> = sockets
+        .iter()
+        .map(|(family, socket)| reflexive_candidate(family, socket, stun_servers, deadline, rng))
+        .collect();
+    for observed in join_all(probes).await.into_iter().flatten() {
+        if !out.iter().any(|c| c.addr == observed) {
+            out.push(Candidate { addr: observed, kind: CandidateKind::ServerReflexive });
         }
     }
     out.truncate(MAX_CANDIDATES);
     out
+}
+
+/// The reflexive address of one family, or `None` when no server of that family
+/// answers inside the gather budget.
+async fn reflexive_candidate(
+    family: Family,
+    socket: &UdpSocket,
+    stun_servers: &[String],
+    deadline: Instant,
+    rng: &SystemRandom,
+) -> Option<SocketAddr> {
+    // Resolve and filter before capping, so IPv6 servers behind IPv4 entries in
+    // the configured list still get queried.
+    let mut servers = Vec::new();
+    for server in stun_servers.iter().take(MAX_STUN_SERVERS) {
+        for addr in resolve(server).await {
+            if addr.is_ipv4() == (family == Family::V4) && plausible(&addr) && !servers.contains(&addr) {
+                servers.push(addr);
+            }
+        }
+        if servers.len() >= 3 {
+            break;
+        }
+    }
+
+    for server_addr in servers.into_iter().take(3) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return None;
+        }
+        match stun_query(socket, server_addr, left, rng).await {
+            Some(mapped) => return Some(wire_addr(mapped)),
+            None => debug!(%server_addr, "stun query got no answer"),
+        }
+    }
+    None
 }
 
 async fn stun_query(socket: &UdpSocket, server: SocketAddr, wait: Duration, rng: &SystemRandom) -> Option<SocketAddr> {
@@ -977,6 +1002,52 @@ mod tests {
             gathered.iter().any(|c| c.kind == CandidateKind::ServerReflexive),
             "a reachable STUN server must be queried: {gathered:?}"
         );
+    }
+
+    /// Three IPv4 servers that never answer must not consume the whole gather
+    /// budget before the IPv6 pass is even reached.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_ipv4_stun_does_not_starve_ipv6() {
+        let sockets = bind_udp(0).await.unwrap();
+        if sockets.v6.is_none() {
+            return;
+        }
+
+        let mut holes = Vec::new();
+        let mut servers = Vec::new();
+        for _ in 0..3 {
+            let hole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            servers.push(hole.local_addr().unwrap().to_string());
+            holes.push(hole);
+        }
+
+        let responder = UdpSocket::bind("[::1]:0").await.unwrap();
+        let responder_addr = responder.local_addr().unwrap();
+        servers.push(responder_addr.to_string());
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = responder.recv_from(&mut buf).await {
+                if let Some(txid) = stun::parse_request(&buf[..n]) {
+                    let reply = stun::encode_response(&txid, from);
+                    let _ = responder.send_to(&reply, from).await;
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let gathered = gather_candidates(&sockets, &servers, &SystemRandom::new()).await;
+        assert!(
+            gathered.iter().any(|c| c.kind == CandidateKind::ServerReflexive && c.addr.is_ipv6()),
+            "an ipv6 reflexive candidate must survive silent ipv4 servers: {gathered:?} in {:?}",
+            started.elapsed()
+        );
+        // Gathering may wait out the silent IPv4 servers, but never past the cap.
+        assert!(
+            started.elapsed() < GATHER_TIMEOUT + Duration::from_millis(500),
+            "gathering overran its budget: {:?}",
+            started.elapsed()
+        );
+        drop(holes);
     }
 
     #[tokio::test]
