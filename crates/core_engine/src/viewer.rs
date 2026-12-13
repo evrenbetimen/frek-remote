@@ -30,7 +30,10 @@ const ANSWER_WAIT: Duration = Duration::from_secs(15);
 const QUIC_WAIT: Duration = Duration::from_secs(6);
 const RELAY_WAIT: Duration = Duration::from_secs(12);
 const CONFIRM_WAIT: Duration = Duration::from_secs(5);
-const MAX_RETRIES: u32 = 6;
+/// Ceiling on the reconnect backoff. Retrying itself has no attempt limit: a
+/// network that is down for a minute is not a reason to end a session the user
+/// is still sitting in front of.
+const MAX_BACKOFF: Duration = Duration::from_secs(10);
 const PEER_SILENCE: Duration = Duration::from_secs(10);
 /// How long direct QUIC gets before the relay is offered instead. A good
 /// network completes the dial and handshake well inside this; a network where
@@ -154,10 +157,9 @@ pub async fn run(ctx: ViewerContext, mut commands: mpsc::Receiver<ViewerCommand>
             Err(e) => e.to_string(),
         };
         failures += 1;
-        if failures > MAX_RETRIES {
-            break Some(format!("giving up after {MAX_RETRIES} attempts: {reason}"));
-        }
-        let backoff = Duration::from_millis(500 * 2u64.pow(failures.min(5) - 1)).min(Duration::from_secs(10));
+        let backoff = backoff_for(failures);
+        // Attempts are counted for the log and the UI, never as a limit: only a
+        // final error (wrong password, host rejection) or the user ends this.
         warn!(%reason, attempt = failures, ?backoff, "viewer reconnecting");
         emit(SessionState::Reconnecting, None, Some(reason));
         tokio::select! {
@@ -167,6 +169,13 @@ pub async fn run(ctx: ViewerContext, mut commands: mpsc::Receiver<ViewerCommand>
         }
     };
     emit(SessionState::Ended, None, final_reason);
+}
+
+/// Wait before reconnect attempt N (1-based). It doubles to a ceiling and stays
+/// there: past ten seconds a user has already decided whether to wait, and
+/// retrying forever is the point rather than a limit to avoid.
+fn backoff_for(attempt: u32) -> Duration {
+    Duration::from_millis(500 * 2u64.pow(attempt.clamp(1, 6) - 1)).min(MAX_BACKOFF)
 }
 
 fn new_session_id(rng: &SystemRandom) -> Option<SessionId> {
@@ -682,4 +691,21 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Result<mpsc::Sen
         }
     });
     Ok(tx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The ladder doubles to a ceiling and then stays: an outage that lasts
+    /// minutes must not push the next attempt further out than ten seconds.
+    #[test]
+    fn reconnect_backoff_grows_to_a_ceiling() {
+        assert_eq!(backoff_for(1), Duration::from_millis(500));
+        assert_eq!(backoff_for(2), Duration::from_secs(1));
+        assert_eq!(backoff_for(4), Duration::from_secs(4));
+        assert_eq!(backoff_for(5), Duration::from_secs(8));
+        assert_eq!(backoff_for(6), MAX_BACKOFF);
+        assert_eq!(backoff_for(500), MAX_BACKOFF);
+    }
 }
