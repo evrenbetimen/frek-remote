@@ -341,6 +341,24 @@ pub async fn read_loop<R: AsyncRead + Unpin>(mut reader: R, tx: mpsc::Sender<UiC
 mod tests {
     use super::*;
 
+    #[test]
+    fn shell_input_envelopes_parse() {
+        let cases = [
+            r#"{"type":"viewer.input","event":{"mouseMove":{"x":0.5,"y":0.5}}}"#,
+            r#"{"type":"viewer.input","event":{"mouseButton":{"button":"left","down":true}}}"#,
+            r#"{"type":"viewer.input","event":{"wheel":{"dx":0.0,"dy":-120.0}}}"#,
+            r#"{"type":"viewer.input","event":{"key":{"code":"KeyA","down":true}}}"#,
+            r#"{"type":"viewer.input","event":"releaseAll"}"#,
+        ];
+        for case in cases {
+            match serde_json::from_str::<UiCommand>(case) {
+                Ok(UiCommand::ViewerInput { .. }) => {}
+                Ok(other) => panic!("parsed as the wrong command: {other:?} for {case}"),
+                Err(e) => panic!("failed to parse {case}: {e}"),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn frames_roundtrip_through_pipe() {
         let (sink, outputs) = ui_channel();
