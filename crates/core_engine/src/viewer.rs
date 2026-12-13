@@ -480,6 +480,11 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sen
         let mut offset: Option<i64> = None;
         let mut tick = interval(Duration::from_millis(audio::FRAME_MS as u64));
         let mut out = Vec::new();
+        // One-way delay from the host's stamp to local arrival, and the reserve
+        // that has to drain before a frame is audible.
+        let mut worst_one_way_us = 0i64;
+        let mut played = 0u64;
+        let mut report = Instant::now();
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => return,
@@ -487,7 +492,7 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sen
                     let Some(frame) = frame else { return };
                     let local_us = start.elapsed().as_micros() as i64;
                     let offset = *offset.get_or_insert(local_us - frame.pts_us as i64);
-                    let _ = offset;
+                    worst_one_way_us = worst_one_way_us.max(local_us - offset - frame.pts_us as i64);
                     if let Err(e) = player.push_packet(frame.pts_us, frame.data.as_slice()) {
                         debug!(error = %e, "audio decode failed");
                     }
@@ -498,11 +503,28 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Option<mpsc::Sen
                     match player.tick(now_host, &mut out) {
                         Ok(audio::Playout::Idle) => {}
                         Ok(_) => {
+                            played += 1;
                             if let Err(e) = playback.write(&out) {
                                 debug!(error = %e, "audio write failed");
                             }
                         }
                         Err(e) => debug!(error = %e, "audio playout failed"),
+                    }
+                    if report.elapsed() >= Duration::from_secs(1) {
+                        let stats = player.stats();
+                        info!(
+                            played,
+                            concealed = stats.concealed,
+                            late = stats.dropped_late,
+                            excess = stats.dropped_excess,
+                            reserve = player.depth(),
+                            one_way_ms = worst_one_way_us as f64 / 1000.0,
+                            // Frames held before a frame is audible, in ms.
+                            reserve_ms = player.depth() as u64 * audio::FRAME_MS as u64,
+                            "audio playout"
+                        );
+                        worst_one_way_us = 0;
+                        report = Instant::now();
                     }
                 }
             }

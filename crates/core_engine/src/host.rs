@@ -452,6 +452,7 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
         };
         let mut packets = Vec::new();
         let mut seq = 0u64;
+        let mut window = (Instant::now(), 0u64, 0usize);
         loop {
             let chunk = match chunks.recv_timeout(Duration::from_millis(500)) {
                 Ok(Ok(chunk)) => chunk,
@@ -468,6 +469,8 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
                 continue;
             }
             for (_, pts_us, data) in packets.drain(..) {
+                window.1 += 1;
+                window.2 += data.len();
                 let frame = AudioFrame { seq, pts_us, data: Bytes(data) };
                 seq += 1;
                 match sender.try_send_audio(frame) {
@@ -475,6 +478,17 @@ fn spawn_audio_sender(ui: UiSink, sender: SecureSender, chunks: crate::audio::de
                     Ok(VideoSend::Dropped) => debug!("audio queue full; frame dropped"),
                     Err(_) => return,
                 }
+            }
+            let elapsed = window.0.elapsed();
+            if elapsed >= Duration::from_secs(1) {
+                let secs = elapsed.as_secs_f64();
+                info!(
+                    packets = window.1,
+                    bytes = window.2,
+                    kbps = (window.2 as f64 * 8.0) / secs / 1000.0,
+                    "audio sent"
+                );
+                window = (Instant::now(), 0, 0);
             }
         }
     });
