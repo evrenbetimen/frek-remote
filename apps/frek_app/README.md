@@ -22,6 +22,7 @@ apps/frek_app
 │           ├── shell.dart        window layout, server dialog, status bar
 │           ├── theme.dart        brand colours (#3a4450 / #252b33 / #2fd06a)
 │           └── widgets…          host panel, connect form, stage, side rail
+├── packages/frek_video/          Swift plugin: VideoToolbox decode → Flutter texture
 ├── macos
 │   ├── Runner/                   the normal Xcode runner (used by `flutter build macos`)
 │   └── clt_runner/               programmatic runner for machines without Xcode
@@ -92,24 +93,29 @@ flutter test                       # unit + widget tests (no binaries needed)
 cd ../.. && cargo build --release -p remoti-core --bin remoti-agent
 ```
 
-### Run with Xcode installed
+### Run (the supported path)
 
 ```bash
 cd apps/frek_app
-flutter run -d macos
+flutter run -d macos            # or: flutter build macos --debug
+open "build/macos/Build/Products/Debug/Frek Remote.app"
 ```
 
-### Run without Xcode (this MacBook today)
+The Xcode target embeds `remoti-agent` into `Contents/Resources/bin` through the
+"Bundle Agent" build phase and signs it, so the `.app` is self-contained.
+
+### Run without Xcode (fallback)
 
 `flutter build macos` needs `xcodebuild`, which the Command Line Tools do not
 provide. `tool/build_macos_clt.sh` does the same three steps by hand —
-`flutter assemble`, `swiftc`, ad-hoc `codesign` — and bundles the agent into
-`Contents/Resources/bin/`:
+`flutter assemble`, `swiftc`, ad-hoc `codesign` — and bundles the agent. It
+writes to `build/macos-clt/` so it never shadows an Xcode build, and it cannot
+build CocoaPods plugins, so video decode is only available on the Xcode path:
 
 ```bash
 cd apps/frek_app
 ./tool/build_macos_clt.sh debug          # or: release
-open "build/macos/Build/Products/Debug/Frek Remote.app"
+open "build/macos-clt/Debug/Frek Remote.app"
 ```
 
 The bundle identifier is `org.frek.remote` and the Dock icon comes from
@@ -148,10 +154,23 @@ FREK_E2E=1 flutter test test/real_session_test.dart
 They call the same model methods the buttons call, so a scripted run is a real
 session; `[selfcheck]` lines on stdout record every state transition.
 
-## Not implemented yet
+## Video
 
-Video decoding and input forwarding. The stage is deliberately a placeholder
-that shows the stream the agent is delivering (codec, resolution, frame and byte
-counters, keyframe age) without pretending to paint pixels. The plan for decode
-is a platform-texture plugin over VideoToolbox; see
-`~/.capy/artifacts/captain-frek-remote/reports/HOME-20.md`.
+`packages/frek_video` decodes the agent's H.265/H.264 access units with
+`VTDecompressionSession` (realtime mode, NV12 output) and presents them through a
+`FlutterTexture`, which the stage paints with a plain `Texture` widget. The
+plugin splits Annex-B NALs, keeps the parameter sets (in-band on keyframes,
+`hev1`), rebuilds the `CMVideoFormatDescription` when they change, and converts
+picture NALs to 4-byte-length AVCC sample buffers. The shell submits at most two
+access units in flight and turns decode errors into a throttled
+`viewer.requestKeyframe`, so a lost keyframe heals by itself.
+
+The only remaining gap in the session path is **input forwarding**
+(`viewer.input`); the shell never sends input commands today.
+
+### Fault-injection switch
+
+`--decode-fault-after <seconds>` damages the next access unit after N seconds of
+a live viewer session (`debugCorruptNext` in the plugin) so the recovery path —
+decode error → keyframe request → resumed frames — can be exercised from a
+script.

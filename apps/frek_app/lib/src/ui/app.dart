@@ -88,6 +88,7 @@ class _FrekAppState extends State<FrekApp> {
       'frames=${_model.stream.frames}',
       'decoded=${_model.decodedFrames}',
       'texture=${_model.videoTextureId ?? '-'}',
+      'kf=${_model.keyframeRequests}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
