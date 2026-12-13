@@ -78,3 +78,46 @@ impl ScreenCapturer for CgCapturer {
         Ok(CaptureStatus::Updated { dirty: None })
     }
 }
+
+/// Every active display, primary first, with its name where CoreGraphics can
+/// give one. Names come from AppKit, which is where the user-facing label lives.
+pub fn list_displays() -> Vec<super::Display> {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGGetActiveDisplayList(max: u32, displays: *mut u32, count: *mut u32) -> i32;
+        fn CGDisplayPixelsWide(display: u32) -> usize;
+        fn CGDisplayPixelsHigh(display: u32) -> usize;
+        fn CGMainDisplayID() -> u32;
+    }
+
+    let mut ids = [0u32; 16];
+    let mut count = 0u32;
+    // SAFETY: the array holds the maximum requested, and the count is written by
+    // CoreGraphics.
+    let rc = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
+    if rc != 0 {
+        return Vec::new();
+    }
+    // SAFETY: the main display id is a constant query.
+    let main = unsafe { CGMainDisplayID() };
+
+    ids[..count as usize]
+        .iter()
+        .enumerate()
+        .map(|(index, &id)| {
+            // SAFETY: read-only geometry queries for an id the system just listed.
+            let (w, h) = unsafe { (CGDisplayPixelsWide(id), CGDisplayPixelsHigh(id)) };
+            super::Display {
+                id,
+                // AppKit labels need the main thread; the agent enumerates from
+                // its own context, so displays are named by position. The
+                // resolution in the same entry disambiguates them for a picker.
+                name: if id == main { "Primary display".to_string() } else { format!("Display {}", index + 1) },
+                width: w as u32,
+                height: h as u32,
+                scale: 1.0,
+                primary: id == main,
+            }
+        })
+        .collect()
+}

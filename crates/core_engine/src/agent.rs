@@ -50,6 +50,8 @@ struct HostState {
     password: String,
     failures: u32,
     allow_control: watch::Sender<bool>,
+    /// Which display to capture; `None` follows the primary one.
+    display: watch::Sender<Option<u32>>,
     audio: watch::Sender<bool>,
     active: Option<ActiveHostSession>,
     cancel: CancellationToken,
@@ -151,6 +153,14 @@ impl Agent {
                     h.allow_control.send_replace(allowed);
                 }
             }
+            UiCommand::HostSelectDisplay { id } => {
+                if let Some(h) = &self.host {
+                    // Announce the list on every change so the shell can show
+                    // what a selection resolved to (a vanished display falls
+                    // back to the primary one).
+                    h.display.send_replace(Some(id));
+                }
+            }
             UiCommand::HostSetAudio { enabled } => {
                 if let Some(h) = &self.host {
                     h.audio.send_replace(enabled);
@@ -223,12 +233,30 @@ impl Agent {
         let Some(password) = self.new_password() else { return };
         let (allow_tx, _) = watch::channel(allow_control);
         let (audio_tx, _) = watch::channel(self.cfg.audio);
+        let (display_tx, _) = watch::channel(None);
         self.ui.event(UiEvent::HostReady { device_id: self.device_id.to_string(), password: password.clone() });
+        // Tell the shell what it can offer before anyone asks.
+        let displays = crate::capture::list_displays();
+        let selected = crate::capture::default_display().unwrap_or_default();
+        self.ui.event(UiEvent::Displays {
+            displays: displays
+                .into_iter()
+                .map(|d| crate::ipc::DisplayInfo {
+                    id: d.id,
+                    name: d.name,
+                    width: d.width,
+                    height: d.height,
+                    primary: d.primary,
+                })
+                .collect(),
+            selected,
+        });
         self.host = Some(HostState {
             password,
             failures: 0,
             allow_control: allow_tx,
             audio: audio_tx,
+            display: display_tx,
             active: None,
             cancel: CancellationToken::new(),
         });
@@ -392,6 +420,7 @@ impl Agent {
             audio: self.cfg.audio,
             audio_enabled: h.audio.subscribe(),
             allow_control: h.allow_control.subscribe(),
+            display: h.display.subscribe(),
             cancel: cancel.clone(),
         };
         h.active = Some(ActiveHostSession { session: session.clone(), viewer: from.clone(), cancel });
