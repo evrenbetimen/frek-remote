@@ -3,7 +3,14 @@
 /// The stage paints decoded frames and is also the input surface: pointer and
 /// keyboard events are forwarded to the remote only while its host allows
 /// control, and every hold is released when the surface loses focus.
+///
+/// Keys take one of two paths. Shortcuts and functional keys go out as raw key
+/// codes; everything a layout or an input method decides (Turkish ç, a dead
+/// key, a CJK conversion) goes through a hidden editable surface and leaves as
+/// composed text, which is the only way those characters reach the remote.
 library;
+
+import 'dart:async';
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +18,7 @@ import 'package:flutter/services.dart';
 
 import '../../agent/input.dart';
 import '../../agent/protocol.dart';
+import '../../agent/text_input.dart';
 import '../../state/app_model.dart';
 import '../app_scope.dart';
 import '../theme.dart';
@@ -372,6 +380,10 @@ class SessionStrip extends StatelessWidget {
                 ),
               ],
               const Spacer(),
+              if (session != null) ...[
+                ClipboardIndicator(transfer: model.lastClipboard),
+                const SizedBox(width: 8),
+              ],
               if (session?.role == SessionRole.viewer && session?.state == SessionState.connected)
                 TextButton.icon(
                   onPressed: model.requestKeyframe,
@@ -444,23 +456,32 @@ class _RemoteFrame extends StatefulWidget {
 
 class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver {
   final FocusNode _focus = FocusNode(debugLabel: 'frek-remote-input');
+  final FocusNode _editorFocus = FocusNode(debugLabel: 'frek-remote-text');
+  final TextEditingController _editor = TextEditingController();
+  final TextCommitter _committer = TextCommitter();
+  final KeyPathRouter _router = KeyPathRouter();
   Offset? _pendingMove;
   bool _moveScheduled = false;
   int _heldButtons = 0;
   bool _focused = false;
   Size _viewport = Size.zero;
+  String? _blocked;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _focus.addListener(_onFocusChanged);
+    _editor.addListener(_onEditorValue);
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _focus.removeListener(_onFocusChanged);
+    _editor.removeListener(_onEditorValue);
+    _editor.dispose();
+    _editorFocus.dispose();
     _focus.dispose();
     super.dispose();
   }
@@ -468,14 +489,52 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   /// Leaving the app must not leave a key or button held on the remote.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) widget.model.releaseRemoteInput();
+    if (state != AppLifecycleState.resumed) {
+      _router.clear();
+      _resetEditor();
+      widget.model.releaseRemoteInput();
+    }
   }
 
   void _onFocusChanged() {
     final focused = _focus.hasFocus;
     if (focused == _focused) return;
-    if (!focused) widget.model.releaseRemoteInput();
+    if (!focused) {
+      _router.clear();
+      _resetEditor();
+      widget.model.releaseRemoteInput();
+    }
     setState(() => _focused = focused);
+  }
+
+  /// Sends what the platform text input committed, and only that: a value with
+  /// an open composition is a preview (a dead key, a CJK conversion) the remote
+  /// must never receive. Handled in [TextCommitter], tested without a window.
+  void _onEditorValue() {
+    final value = _editor.value;
+    final text = _committer.next(value);
+    if (text == null || text.isEmpty) return;
+    if (!widget.model.sendInput(textEvent(text))) {
+      // Control is off: drop it instead of letting it arrive when it returns.
+      _resetEditor();
+      return;
+    }
+    if (!(value.composing.isValid && !value.composing.isCollapsed)) {
+      _editor.value = const TextEditingValue(
+        text: '',
+        selection: TextSelection.collapsed(offset: 0),
+      );
+      _committer.reset();
+    }
+  }
+
+  void _resetEditor() {
+    _committer.reset();
+    if (_editor.text.isEmpty) return;
+    _editor.value = const TextEditingValue(
+      text: '',
+      selection: TextSelection.collapsed(offset: 0),
+    );
   }
 
   Size get _frameSize => Size(
@@ -505,7 +564,10 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   void _onPointerHover(PointerHoverEvent event) => _queueMove(event.localPosition);
 
   void _onPointerDown(PointerDownEvent event) {
-    _focus.requestFocus();
+    // The editable surface is what gives the platform input method a document
+    // to compose into, so it is what takes the keyboard — the surrounding
+    // Focus node only watches for focus loss and classifies keys.
+    (_blocked == null ? _editorFocus : _focus).requestFocus();
     final point = _normalize(event.localPosition);
     if (point != null) widget.model.sendInput(mouseMoveEvent(point));
     final added = event.buttons & ~_heldButtons;
@@ -535,6 +597,10 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    // Raw keys only for shortcuts and functional keys; everything else is left
+    // to the platform text input, whose committed text is sent from
+    // [_onEditorValue]. Sending both would type every character twice.
+    if (_router.route(event) != KeyPath.raw) return KeyEventResult.ignored;
     final payload = switch (event) {
       KeyDownEvent() || KeyRepeatEvent() => keyEvent(event.physicalKey, down: true),
       KeyUpEvent() => keyEvent(event.physicalKey, down: false),
@@ -551,6 +617,7 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
     final model = widget.model;
     final aspect = widget.width > 0 && widget.height > 0 ? widget.width / widget.height : 16 / 9;
     final blocked = model.inputBlockedReason;
+    _blocked = blocked;
     return Center(
       child: AspectRatio(
         aspectRatio: aspect,
@@ -591,6 +658,7 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
                         fit: StackFit.expand,
                         children: [
                           Texture(textureId: widget.textureId),
+                          if (model.switchingStream) const _SwitchingStreamBanner(),
                           Positioned(
                             left: 10,
                             bottom: 10,
@@ -623,6 +691,7 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
                             top: 10,
                             child: _InputHint(focused: _focused, blocked: blocked),
                           ),
+                          if (blocked == null) _textSurface(),
                         ],
                       ),
                     ),
@@ -631,6 +700,81 @@ class _RemoteFrameState extends State<_RemoteFrame> with WidgetsBindingObserver 
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+
+  /// The platform's text input, invisible but real: this is what makes dead
+  /// keys, Turkish diacritics and CJK composition work, because the OS composes
+  /// into it and the committed text is what gets forwarded. It is only mounted
+  /// while the remote accepts input, so with control off the local window keeps
+  /// its own keys.
+  Widget _textSurface() {
+    return Positioned.fill(
+      child: IgnorePointer(
+        child: Opacity(
+          opacity: 0,
+          child: TextField(
+            key: remoteTextSurfaceKey,
+            controller: _editor,
+            focusNode: _editorFocus,
+            maxLines: 1,
+            autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
+            keyboardType: TextInputType.text,
+            textInputAction: TextInputAction.none,
+            // The stage is the field: a click anywhere in it must not count as
+            // a tap outside an editor and drop the keyboard again.
+            onTapOutside: (_) {},
+            showCursor: false,
+            cursorColor: Colors.transparent,
+            cursorWidth: 0,
+            style: const TextStyle(color: Colors.transparent, fontSize: 1),
+            decoration: const InputDecoration.collapsed(hintText: ''),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Shown while a switch is in flight: the old picture stays on purpose, so the
+/// stage says why instead of looking frozen.
+class _SwitchingStreamBanner extends StatelessWidget {
+  const _SwitchingStreamBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return Align(
+      alignment: Alignment.topCenter,
+      child: Container(
+        margin: const EdgeInsets.only(top: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+        decoration: BoxDecoration(
+          color: FrekColors.ink.withValues(alpha: 0.88),
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: FrekColors.warning.withValues(alpha: 0.6)),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const SizedBox(
+              width: 11,
+              height: 11,
+              child: CircularProgressIndicator(strokeWidth: 1.5, color: FrekColors.warning),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              'Ekran değişiyor · son kare korunuyor, yeni akışın anahtar karesi bekleniyor',
+              style: TextStyle(
+                fontSize: 10.5,
+                fontWeight: FontWeight.w600,
+                color: FrekColors.warning,
+              ),
+            ),
+          ],
         ),
       ),
     );
@@ -678,6 +822,94 @@ class _InputHint extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Identifies the invisible editable surface in tests and in the widget tree.
+const Key remoteTextSurfaceKey = ValueKey('frek-remote-text-surface');
+
+/// The last clipboard transfer the agent reported, and how long ago. Muted
+/// until there is one: the shell never raises this on its own.
+class ClipboardIndicator extends StatefulWidget {
+  const ClipboardIndicator({super.key, required this.transfer});
+
+  final ClipboardTransfer? transfer;
+
+  @override
+  State<ClipboardIndicator> createState() => _ClipboardIndicatorState();
+}
+
+class _ClipboardIndicatorState extends State<ClipboardIndicator> {
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _sync();
+  }
+
+  @override
+  void didUpdateWidget(ClipboardIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.transfer?.at != widget.transfer?.at) _sync();
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  /// Ticks only while the age is worth showing as a live number.
+  void _sync() {
+    _ticker?.cancel();
+    _ticker = null;
+    if (widget.transfer == null) return;
+    _ticker = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      setState(() {});
+      if (DateTime.now().difference(widget.transfer!.at) > const Duration(minutes: 5)) {
+        timer.cancel();
+      }
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final transfer = widget.transfer;
+    if (transfer == null) {
+      return const Tooltip(
+        message: 'Bu oturumda pano aktarımı olmadı',
+        child: Pill(label: 'PANO · —', color: FrekColors.textMuted),
+      );
+    }
+    final sent = transfer.direction == ClipboardDirection.sent;
+    final age = _age(transfer.at, DateTime.now());
+    final at =
+        '${transfer.at.hour.toString().padLeft(2, '0')}:'
+        '${transfer.at.minute.toString().padLeft(2, '0')}:'
+        '${transfer.at.second.toString().padLeft(2, '0')}';
+    return Tooltip(
+      message:
+          'Son pano aktarımı: ${sent ? 'gönderildi' : 'alındı'} · '
+          '${transfer.bytes} bayt · $at (${transfer.role == SessionRole.host ? 'paylaşım' : 'bağlantı'} tarafı)',
+      child: Pill(
+        label: 'PANO · ${sent ? '↑' : '↓'} $age',
+        color: FrekColors.accent,
+        leading: Icon(sent ? Icons.north_east : Icons.south_west, size: 10, color: FrekColors.accent),
+      ),
+    );
+  }
+}
+
+String _age(DateTime at, DateTime now) {
+  final delta = now.difference(at);
+  if (delta.inSeconds < 2) return 'şimdi';
+  if (delta.inSeconds < 60) return '${delta.inSeconds} sn';
+  if (delta.inMinutes < 60) return '${delta.inMinutes} dk';
+  return '${at.hour.toString().padLeft(2, '0')}:${at.minute.toString().padLeft(2, '0')}';
 }
 
 class _GridPainter extends CustomPainter {

@@ -92,6 +92,17 @@ Map<String, Object?>? keyEvent(PhysicalKeyboardKey key, {required bool down}) {
   };
 }
 
+/// `{text: {text}}`: committed text from a layout or an input method, injected
+/// as a string rather than replayed as keycodes. The core filters control and
+/// bidi characters and caps one event at 256 characters, so callers keep the
+/// slice small.
+Map<String, Object?>? textEvent(String text) {
+  if (text.isEmpty) return null;
+  return <String, Object?>{
+    'text': <String, Object?>{'text': text},
+  };
+}
+
 /// `InputEvent::ReleaseAll` is an opaque unit variant, so it serializes to the
 /// bare string rather than an object.
 const Object releaseAllEvent = 'releaseAll';

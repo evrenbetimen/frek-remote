@@ -32,6 +32,15 @@ LinkKind? linkKindFrom(String? raw) => switch (raw) {
   _ => null,
 };
 
+/// Which way a clipboard value travelled, from the reporting machine's side.
+enum ClipboardDirection { sent, received }
+
+ClipboardDirection? clipboardDirectionFrom(String? raw) => switch (raw) {
+  'sent' => ClipboardDirection.sent,
+  'received' => ClipboardDirection.received,
+  _ => null,
+};
+
 String linkKindLabel(LinkKind? kind) => switch (kind) {
   LinkKind.quic => 'Direct QUIC (P2P)',
   LinkKind.relay => 'Relayed (WebSocket)',
@@ -86,6 +95,16 @@ sealed class UiEvent {
         );
       case 'control':
         return ControlEvent(allowed: json['allowed'] == true);
+      case 'displays':
+        return DisplaysEvent(
+          displays: RemoteDisplay.list(json['displays']),
+          selected: _int(json['selected']),
+        );
+      case 'clipboard':
+        final role = sessionRoleFrom(_string(json['role']));
+        final direction = clipboardDirectionFrom(_string(json['direction']));
+        if (role == null || direction == null) return null;
+        return ClipboardEvent(role: role, direction: direction, bytes: _int(json['bytes']) ?? 0);
       case 'stats':
         return StatsEvent(
           role: sessionRoleFrom(_string(json['role'])),
@@ -184,6 +203,74 @@ class ControlEvent extends UiEvent {
   final bool allowed;
 }
 
+/// One clipboard value that crossed the link. Only the agent emits this, and
+/// only after the value really moved: the shell renders it as-is and never
+/// raises the indicator on its own.
+class ClipboardEvent extends UiEvent {
+  const ClipboardEvent({required this.role, required this.direction, required this.bytes});
+
+  /// Which side of the session moved it.
+  final SessionRole role;
+  final ClipboardDirection direction;
+
+  /// UTF-8 length of the text, capped at 32 KiB in the core.
+  final int bytes;
+}
+
+/// A display the host can capture, as the agent enumerated it. Ids are the
+/// agent's; the shell only echoes them back in `host.selectDisplay`.
+class RemoteDisplay {
+  const RemoteDisplay({
+    required this.id,
+    required this.name,
+    required this.width,
+    required this.height,
+    required this.primary,
+  });
+
+  final int id;
+  final String name;
+  final int width;
+  final int height;
+  final bool primary;
+
+  /// Parses the event's array, dropping entries that are not shaped like a
+  /// display rather than failing the whole event.
+  static List<RemoteDisplay> list(Object? raw) {
+    if (raw is! List) return const <RemoteDisplay>[];
+    final out = <RemoteDisplay>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final id = _int(item['id']);
+      if (id == null) continue;
+      out.add(
+        RemoteDisplay(
+          id: id,
+          name: _string(item['name']) ?? 'Ekran $id',
+          width: _int(item['width']) ?? 0,
+          height: _int(item['height']) ?? 0,
+          primary: item['primary'] == true,
+        ),
+      );
+    }
+    return out;
+  }
+}
+
+/// The host's display list and its current selection. Sent when hosting starts
+/// and again after every selection change, so the shell follows the agent's
+/// answer instead of tracking its own.
+class DisplaysEvent extends UiEvent {
+  const DisplaysEvent({required this.displays, required this.selected});
+
+  final List<RemoteDisplay> displays;
+
+  /// Id of the display being captured now. The agent resolves a request that
+  /// no longer exists back to its primary, so this is the answer, not the
+  /// request.
+  final int? selected;
+}
+
 class StatsEvent extends UiEvent {
   const StatsEvent({
     required this.bitrateBps,
@@ -265,6 +352,13 @@ abstract final class UiCommand {
   static Map<String, Object?> hostSetAudio({required bool enabled}) => {
     'type': 'host.setAudio',
     'enabled': enabled,
+  };
+
+  /// Captures a different display. [id] comes straight from the `displays`
+  /// event; the agent re-announces the list with the display it ended up on.
+  static Map<String, Object?> hostSelectDisplay({required int id}) => {
+    'type': 'host.selectDisplay',
+    'id': id,
   };
 
   /// [codecs] are the wire names the shell can decode today: `h264`, `h265`,

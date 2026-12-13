@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 
 use crate::audio;
 use crate::handshake::{HandshakeError, ViewerHandshake};
-use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink, VideoPacket, webcodecs_codec};
+use crate::ipc::{ClipboardDirection, SessionRole, SessionState, UiEvent, UiSink, VideoPacket, webcodecs_codec};
 use crate::network;
 use crate::relay;
 use crate::router::{Router, SessionInbox};
@@ -329,6 +329,8 @@ async fn stream_loop(
         ctx.cancel.clone(),
         clip_gate.clone(),
         clip_allowed.clone(),
+        ctx.ui.clone(),
+        SessionRole::Viewer,
     ) {
         debug!(error = %e, "clipboard watcher did not start");
     }
@@ -429,6 +431,11 @@ async fn stream_loop(
                         if let Ok(mut gate) = clip_gate.lock() {
                             gate.mark_applied(&text);
                         }
+                        ctx.ui.event(UiEvent::Clipboard {
+                            role: SessionRole::Viewer,
+                            direction: ClipboardDirection::Received,
+                            bytes: text.len() as u32,
+                        });
                     }
                     WireMessage::Ping { nonce, sent_us } => {
                         if link.sender.send(&WireMessage::Pong { nonce, sent_us }).await.is_err() {
