@@ -270,9 +270,9 @@ pub struct SckCapturer {
 unsafe impl Send for SckCapturer {}
 
 impl SckCapturer {
-    /// Opens the display, optionally with system audio attached to the same
-    /// SCK stream: one capture path and one Screen Recording permission.
-    pub fn new_with_audio(audio: bool) -> Result<Self, CaptureError> {
+    /// Opens `display` (primary when `None`), optionally with system audio on
+    /// the same stream: one capture path and one Screen Recording permission.
+    pub fn new_with_display(audio: bool, display: Option<u32>) -> Result<Self, CaptureError> {
         // SAFETY: CoreGraphics display queries.
         let (main, width, height) = unsafe {
             let id = CGMainDisplayID();
@@ -301,11 +301,23 @@ impl SckCapturer {
         // SAFETY: read-only property access on live objects.
         let display = unsafe {
             let displays = content.displays();
+            // An explicit selection wins; otherwise the main display, which is
+            // what every session before multi-monitor capture used.
+            let wanted = display.unwrap_or(main);
             let mut chosen = None;
             for d in displays.iter() {
-                if d.displayID() == main {
+                if d.displayID() == wanted {
                     chosen = Some(d);
                     break;
+                }
+            }
+            if chosen.is_none() && display.is_some() {
+                warn!(display = wanted, "requested display is not capturable; using the main display");
+                for d in displays.iter() {
+                    if d.displayID() == main {
+                        chosen = Some(d);
+                        break;
+                    }
                 }
             }
             chosen.or_else(|| displays.firstObject()).ok_or(CaptureError::Os("no display to capture".into()))?
