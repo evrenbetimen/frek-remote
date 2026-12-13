@@ -295,7 +295,7 @@ async fn stream_loop(
     let initial = controller.current();
     let params = StreamParams::new(initial.bitrate_bps, initial.fps);
     let (frames_tx, mut frames_rx) = mpsc::channel(stream::OUTPUT_QUEUE);
-    let capture_thread = stream::spawn(ctx.capture, codec, params.clone(), frames_tx)
+    let (capture_thread, audio_chunks) = stream::spawn(ctx.capture, codec, params.clone(), frames_tx, ctx.audio)
         .map_err(|e| SessionError::Capture(e.to_string()))?;
 
     link.sender.send(&WireMessage::ControlPermission { allowed: initially_allowed }).await?;
@@ -303,14 +303,19 @@ async fn stream_loop(
     // Audio is announced once per session, whether or not it flows, so the UI
     // can show a real state instead of an optimistic toggle.
     if ctx.audio {
-        match crate::audio::device::system_audio(audio::AUDIO_CHANNELS) {
-            Ok(chunks) => {
+        match audio_chunks {
+            Some(chunks) => {
                 spawn_audio_sender(ctx.ui.clone(), link.sender.clone(), chunks);
                 ctx.ui.event(UiEvent::Audio { enabled: true, reason: None });
             }
-            Err(e) => {
-                warn!(error = %e, "audio requested but unavailable; continuing without it");
-                ctx.ui.event(UiEvent::Audio { enabled: false, reason: Some(e.to_string()) });
+            None => {
+                // The capture backend could not attach audio (no v6 SCK, no
+                // permission, or a platform without a backend yet).
+                warn!("audio requested but the capture backend produced none");
+                ctx.ui.event(UiEvent::Audio {
+                    enabled: false,
+                    reason: Some("audio capture is unavailable on this backend".into()),
+                });
             }
         }
     } else {
