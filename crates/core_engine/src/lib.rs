@@ -17,6 +17,7 @@ pub mod identity;
 pub mod input;
 pub mod ipc;
 pub mod network;
+pub mod preauth;
 pub mod quality;
 pub mod relay;
 pub mod router;

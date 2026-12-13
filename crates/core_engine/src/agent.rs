@@ -1,8 +1,10 @@
 //! Agent event loop: owns signaling, routes peer signals, and supervises the
 //! host and viewer session tasks on behalf of the UI.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 
 use remoti_proto::bytes::Bytes;
 use remoti_proto::decode_binary;
@@ -22,6 +24,7 @@ use crate::host::{self, HostContext, HostOutcome};
 use crate::identity::{self, DeviceIdentity};
 use crate::input;
 use crate::ipc::{SessionRole, UiCommand, UiEvent, UiSink};
+use crate::preauth::PreAuthLimiter;
 use crate::router::{Router, SessionInbox};
 use crate::signaling::{SignalingClient, SignalingEvent, SignalingSender};
 use crate::viewer::{self, ViewerCommand, ViewerContext};
@@ -104,6 +107,12 @@ struct Agent {
     host: Option<HostState>,
     viewer: Option<ViewerState>,
     host_reports: mpsc::Sender<(SessionId, HostOutcome)>,
+    /// Budget for the work a stranger can make this machine do before proving
+    /// anything: see [`crate::preauth`].
+    preauth: PreAuthLimiter,
+    /// Tickets handed out for handshakes still running, by session. Released
+    /// when that session reports back, and expired if it never does.
+    preauth_tickets: HashMap<SessionId, (crate::preauth::Ticket, Instant)>,
 }
 
 pub async fn run(
@@ -137,6 +146,8 @@ pub async fn run(
         host: None,
         viewer: None,
         host_reports,
+        preauth: PreAuthLimiter::new(),
+        preauth_tickets: HashMap::new(),
     };
 
     loop {
@@ -426,7 +437,29 @@ impl Agent {
         }
     }
 
+    /// A handshake that never reports back must not hold capacity forever: a
+    /// hung task would otherwise look like a permanently busy machine.
+    fn release_stale_tickets(&mut self) {
+        const EXPIRY: std::time::Duration = std::time::Duration::from_secs(90);
+        let now = Instant::now();
+        let stale: Vec<SessionId> = self
+            .preauth_tickets
+            .iter()
+            .filter(|(_, (_, at))| now.duration_since(*at) > EXPIRY)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in stale {
+            if let Some((ticket, _)) = self.preauth_tickets.remove(&id) {
+                warn!(session = %id, "handshake ticket expired without a report");
+                self.preauth.release(ticket);
+            }
+        }
+    }
+
     fn on_host_report(&mut self, session: SessionId, outcome: HostOutcome) {
+        if let Some((ticket, _)) = self.preauth_tickets.remove(&session) {
+            self.preauth.release(ticket);
+        }
         let Some(h) = &mut self.host else { return };
         if h.active.as_ref().is_some_and(|a| a.session == session) {
             h.active = None;
@@ -492,6 +525,7 @@ impl Agent {
     }
 
     async fn on_offer(&mut self, from: DeviceId, session: SessionId, offer: remoti_proto::peer::Offer) {
+        self.release_stale_tickets();
         let Some(h) = &mut self.host else {
             return self.reject(from, session, RejectReason::Declined).await;
         };
@@ -499,6 +533,16 @@ impl Agent {
             // The signaling server authenticated `from`; the offer must agree.
             return self.reject(from, session, RejectReason::Declined).await;
         }
+        // Everything below costs a key exchange, a socket and a QUIC endpoint.
+        // Admit first, and say why when we do not.
+        let ticket = match self.preauth.admit(from.as_str(), Instant::now()) {
+            Ok(ticket) => ticket,
+            Err(refusal) => {
+                warn!(viewer = %from, reason = refusal.reason(), "refused a handshake before it started");
+                return self.reject(from, session, RejectReason::RateLimited).await;
+            }
+        };
+        self.preauth_tickets.insert(session.clone(), (ticket, Instant::now()));
         if let Some(active) = &h.active {
             if active.viewer != from {
                 return self.reject(from, session, RejectReason::Busy).await;
