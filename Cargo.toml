@@ -11,6 +11,8 @@ repository = "https://github.com/evrenbetimen/frek-remote"
 
 [workspace.dependencies]
 remoti-proto = { path = "crates/proto" }
+# Free-space probe before accepting a file transfer.
+libc = "0.2"
 
 # Async runtime: only the pieces we use, no "full".
 tokio = { version = "1.47", default-features = false, features = [
@@ -22,6 +24,7 @@ tokio = { version = "1.47", default-features = false, features = [
     "io-util",
     "io-std",
     "signal",
+    "fs",
 ] }
 tokio-util = { version = "0.7", default-features = false, features = ["rt"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }

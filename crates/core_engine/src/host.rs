@@ -21,6 +21,7 @@ use crate::audio;
 use crate::capture::CaptureBackend;
 use crate::congestion::{RateConfig, RateController, RateSample};
 use crate::encoder::{self, CodecPreference};
+use crate::file_transfer::{FileCommand, FileManager};
 use crate::handshake::{self, HandshakeError};
 use crate::input::{InputInjector, InputPolicy, InputSanitizer, RetryingInjector, SafeEvent};
 use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink};
@@ -54,6 +55,11 @@ pub struct HostContext {
     pub allow_control: watch::Receiver<bool>,
     /// Display to capture; `None` means the primary one.
     pub display: watch::Receiver<Option<u32>>,
+    /// Where files offered by the viewer are stored on this machine.
+    pub file_dir: std::path::PathBuf,
+    /// Shell-driven file transfers for the live session. Shared across sessions
+    /// so a `host.sendFile` issued between sessions still lands.
+    pub file_commands: Arc<tokio::sync::Mutex<mpsc::Receiver<FileCommand>>>,
     pub cancel: CancellationToken,
 }
 
@@ -356,6 +362,25 @@ async fn stream_loop(
         debug!(error = %e, "clipboard watcher did not start");
     }
 
+    // Files: the session's own manager, on its own streams. It is started after
+    // the link exists because the streams belong to the transport, never to the
+    // control channel that carries input.
+    let files = link.take_files().map(|streams| {
+        let manager = FileManager::new(
+            streams,
+            SessionRole::Host,
+            ctx.ui.clone(),
+            link.sender.clone(),
+            ctx.file_dir.clone(),
+            link.kind,
+        );
+        manager.start(Some(ctx.file_commands.clone()));
+        manager
+    });
+    if files.is_none() {
+        debug!("this transport cannot carry files; transfers will be refused");
+    }
+
     let mut tick = interval(CONTROL_TICK);
     let mut seq = 0u64;
     let mut last_report = (0u32, 0u16);
@@ -441,6 +466,11 @@ async fn stream_loop(
                             gate.mark_applied(&text);
                         }
                     }
+                    WireMessage::FileCancel { id } => {
+                        if let Some(files) = &files {
+                            files.peer_cancelled(id);
+                        }
+                    }
                     WireMessage::ReceiverReport { frames_dropped, decode_queue, .. } => last_report = (frames_dropped, decode_queue),
                     WireMessage::Ping { nonce, sent_us } => link.sender.send(&WireMessage::Pong { nonce, sent_us }).await?,
                     WireMessage::Pong { sent_us, .. } => {
@@ -505,6 +535,11 @@ async fn stream_loop(
     };
 
     // Teardown: stop capture, release any held keys/buttons, say goodbye.
+    if let Some(files) = &files {
+        // In-flight transfers die with the session; a half-written file is
+        // deleted by the receive path, never left looking finished.
+        files.shutdown();
+    }
     params.stop.store(true, Ordering::Relaxed);
     forward(&input_tx, sanitizer.process(InputEvent::ReleaseAll, Instant::now()));
     let _ =

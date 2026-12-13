@@ -52,6 +52,9 @@ struct Cli {
     /// Capture system audio and send it to the viewer.
     #[arg(long)]
     audio: bool,
+    /// Directory received files are written to.
+    #[arg(long = "recv-dir", env = "REMOTI_RECV_DIR")]
+    recv_dir: Option<PathBuf>,
     #[arg(long, value_enum, default_value_t = LogFormat::Text)]
     log_format: LogFormat,
     #[command(subcommand)]
@@ -67,12 +70,18 @@ enum Mode {
         /// Refuse remote input (view-only).
         #[arg(long)]
         view_only: bool,
+        /// Offer this file to whoever connects.
+        #[arg(long = "send-file")]
+        send_file: Option<PathBuf>,
     },
     /// Headless viewer: connects and reports stream statistics.
     Connect {
         device_id: String,
         #[arg(long, env = "REMOTI_PASSWORD")]
         password: String,
+        /// Offer this file to the host once the session is up.
+        #[arg(long = "send-file")]
+        send_file: Option<PathBuf>,
     },
 }
 
@@ -135,6 +144,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         ephemeral_identity: cli.ephemeral_identity,
         force_relay: cli.force_relay,
         audio: cli.audio,
+        file_dir: cli.recv_dir.clone(),
     };
     let cancel = CancellationToken::new();
     spawn_signal_handler(cancel.clone());
@@ -159,17 +169,24 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             })
         }
-        Mode::Host { view_only } => {
-            cmd_tx.send(UiCommand::HostStart { allow_control: !view_only }).await?;
+        Mode::Host { view_only, send_file } => {
+            cmd_tx.send(UiCommand::HostStart { allow_control: !*view_only }).await?;
+            if let Some(path) = send_file.clone() {
+                // The offer waits in the session's queue until a viewer is up.
+                cmd_tx.send(UiCommand::HostSendFile { path: path.to_string_lossy().into_owned() }).await?;
+            }
             keep_open(cmd_tx, cancel.clone());
             tokio::spawn(log_outputs(outputs))
         }
-        Mode::Connect { device_id, password } => {
+        Mode::Connect { device_id, password, send_file } => {
             // Headless: nothing is decoded, so accept any codec the host offers.
             let codecs = vec![VideoCodec::H265, VideoCodec::H264, VideoCodec::Av1];
             cmd_tx
                 .send(UiCommand::ViewerConnect { device_id: device_id.clone(), password: password.clone(), codecs })
                 .await?;
+            if let Some(path) = send_file.clone() {
+                cmd_tx.send(UiCommand::ViewerSendFile { path: path.to_string_lossy().into_owned() }).await?;
+            }
             keep_open(cmd_tx, cancel.clone());
             tokio::spawn(log_outputs(outputs))
         }

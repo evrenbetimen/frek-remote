@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 use crate::capture::{self, CaptureBackend};
 use crate::congestion::RateConfig;
 use crate::encoder::CodecPreference;
+use crate::file_transfer::{self, FileCommand};
 use crate::handshake;
 use crate::host::{self, HostContext, HostOutcome};
 use crate::identity::{self, DeviceIdentity};
@@ -44,6 +45,27 @@ pub struct AgentConfig {
     /// Carry system audio. Off by default: it needs a permission grant on
     /// macOS and costs bandwidth, so enabling it is a deliberate act.
     pub audio: bool,
+    /// Where received files are stored; `~/Downloads/Frek Remote` when unset.
+    pub file_dir: Option<PathBuf>,
+}
+
+/// A role's file transfer commands, plus the receiver the session tasks take.
+struct FileOutbox {
+    send: mpsc::Sender<FileCommand>,
+    receive: Arc<tokio::sync::Mutex<mpsc::Receiver<FileCommand>>>,
+}
+
+impl FileOutbox {
+    fn new() -> Self {
+        let (send, receive) = mpsc::channel(8);
+        Self { send, receive: Arc::new(tokio::sync::Mutex::new(receive)) }
+    }
+
+    fn to(&self, cmd: FileCommand) {
+        if self.send.try_send(cmd).is_err() {
+            debug!("file command queue full or no session; command dropped");
+        }
+    }
 }
 
 struct HostState {
@@ -53,6 +75,7 @@ struct HostState {
     /// Which display to capture; `None` follows the primary one.
     display: watch::Sender<Option<u32>>,
     audio: watch::Sender<bool>,
+    files: FileOutbox,
     active: Option<ActiveHostSession>,
     cancel: CancellationToken,
 }
@@ -66,6 +89,7 @@ struct ActiveHostSession {
 struct ViewerState {
     commands: mpsc::Sender<ViewerCommand>,
     audio: watch::Sender<bool>,
+    files: FileOutbox,
     cancel: CancellationToken,
 }
 
@@ -189,6 +213,30 @@ impl Agent {
             UiCommand::ViewerReport { frames_dropped, decode_queue } => {
                 self.to_viewer(ViewerCommand::Report { frames_dropped, decode_queue })
             }
+            UiCommand::HostSendFile { path } => {
+                if let Some(h) = &self.host {
+                    h.files.to(FileCommand::Send(PathBuf::from(path)));
+                } else {
+                    self.error("file_offer", "dosya göndermek için önce yayın başlatılmalı");
+                }
+            }
+            UiCommand::ViewerSendFile { path } => {
+                if let Some(v) = &self.viewer {
+                    v.files.to(FileCommand::Send(PathBuf::from(path)));
+                } else {
+                    self.error("file_offer", "dosya göndermek için önce bir oturuma bağlanılmalı");
+                }
+            }
+            UiCommand::FileCancel { id } => {
+                // Ids are per session and each role has its own outbox, so
+                // cancelling on both is harmless and never misses the target.
+                if let Some(h) = &self.host {
+                    h.files.to(FileCommand::Cancel(id));
+                }
+                if let Some(v) = &self.viewer {
+                    v.files.to(FileCommand::Cancel(id));
+                }
+            }
             UiCommand::PermissionsCheck => self.report_permissions(),
             UiCommand::PermissionsRequest => {
                 capture::request_permission();
@@ -212,6 +260,12 @@ impl Agent {
         {
             debug!("viewer command queue full; command dropped");
         }
+    }
+
+    /// Where received files go: the configured directory, or the default one
+    /// under Downloads. Created on the first received file.
+    fn file_dir(&self) -> PathBuf {
+        self.cfg.file_dir.clone().unwrap_or_else(file_transfer::default_dir)
     }
 
     fn new_password(&self) -> Option<String> {
@@ -257,6 +311,7 @@ impl Agent {
             allow_control: allow_tx,
             audio: audio_tx,
             display: display_tx,
+            files: FileOutbox::new(),
             active: None,
             cancel: CancellationToken::new(),
         });
@@ -291,6 +346,7 @@ impl Agent {
         }
         let (tx, rx) = mpsc::channel(256);
         let (audio_tx, audio_rx) = watch::channel(self.cfg.audio);
+        let files = FileOutbox::new();
         let cancel = CancellationToken::new();
         let ctx = ViewerContext {
             viewer_id: self.device_id.clone(),
@@ -305,10 +361,12 @@ impl Agent {
             audio: self.cfg.audio,
             audio_enabled: audio_rx,
             codecs,
+            file_dir: self.file_dir(),
+            file_commands: files.receive.clone(),
             cancel: cancel.clone(),
         };
         tokio::spawn(viewer::run(ctx, rx));
-        self.viewer = Some(ViewerState { commands: tx, audio: audio_tx, cancel });
+        self.viewer = Some(ViewerState { commands: tx, audio: audio_tx, files, cancel });
     }
 
     fn stop_viewer(&mut self) {
@@ -407,6 +465,7 @@ impl Agent {
             h.active = None;
         }
         let cancel = h.cancel.child_token();
+        let file_dir = self.cfg.file_dir.clone().unwrap_or_else(file_transfer::default_dir);
         let ctx = HostContext {
             host_id: self.device_id.clone(),
             password: h.password.clone(),
@@ -421,6 +480,8 @@ impl Agent {
             audio_enabled: h.audio.subscribe(),
             allow_control: h.allow_control.subscribe(),
             display: h.display.subscribe(),
+            file_dir,
+            file_commands: h.files.receive.clone(),
             cancel: cancel.clone(),
         };
         h.active = Some(ActiveHostSession { session: session.clone(), viewer: from.clone(), cancel });

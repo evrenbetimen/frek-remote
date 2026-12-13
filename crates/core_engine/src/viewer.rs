@@ -17,6 +17,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::audio;
+use crate::file_transfer::{FileCommand, FileManager};
 use crate::handshake::{HandshakeError, ViewerHandshake};
 use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink, VideoPacket, webcodecs_codec};
 use crate::network;
@@ -67,6 +68,11 @@ pub struct ViewerContext {
     pub audio: bool,
     /// Live mute switch from the shell (`viewer.setAudio`).
     pub audio_enabled: watch::Receiver<bool>,
+    /// Where files the host offers are stored on this machine.
+    pub file_dir: std::path::PathBuf,
+    /// Shell-driven file transfers, shared across reconnects so a
+    /// `viewer.sendFile` issued mid-reconnect still lands.
+    pub file_commands: Arc<tokio::sync::Mutex<mpsc::Receiver<FileCommand>>>,
     pub cancel: CancellationToken,
 }
 
@@ -361,6 +367,24 @@ async fn stream_loop(
         debug!(error = %e, "clipboard watcher did not start");
     }
 
+    // Files ride their own streams; the control channel below keeps carrying
+    // input and clipboard while a transfer is in flight.
+    let files = link.take_files().map(|streams| {
+        let manager = FileManager::new(
+            streams,
+            SessionRole::Viewer,
+            ctx.ui.clone(),
+            link.sender.clone(),
+            ctx.file_dir.clone(),
+            link.kind,
+        );
+        manager.start(Some(ctx.file_commands.clone()));
+        manager
+    });
+    if files.is_none() {
+        debug!("this transport cannot carry files; transfers will be refused");
+    }
+
     let mut bytes_window = 0u64;
     let mut frames_window = 0u32;
     let mut window_start = Instant::now();
@@ -440,6 +464,11 @@ async fn stream_loop(
                     WireMessage::StreamConfig { codec: c, width, height, fps } => {
                         codec = c;
                         ctx.ui.event(UiEvent::VideoConfig { codec: webcodecs_codec(c), width, height, fps });
+                    }
+                    WireMessage::FileCancel { id } => {
+                        if let Some(files) = &files {
+                            files.peer_cancelled(id);
+                        }
                     }
                     WireMessage::ControlPermission { allowed } => {
                         clip_allowed.store(allowed, std::sync::atomic::Ordering::Relaxed);
@@ -554,6 +583,9 @@ async fn stream_loop(
             }
         }
     };
+    if let Some(files) = &files {
+        files.shutdown();
+    }
     if matches!(end, StreamEnd::UserClosed) {
         let _ = timeout(
             Duration::from_millis(300),
