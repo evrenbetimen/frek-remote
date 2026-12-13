@@ -9,6 +9,7 @@ pub mod color;
 pub mod congestion;
 pub mod crypto;
 pub mod encoder;
+pub mod file_transfer;
 pub mod frame;
 pub mod handshake;
 pub mod host;

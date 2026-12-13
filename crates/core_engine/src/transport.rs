@@ -7,10 +7,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use quinn::{RecvStream, SendStream};
 use remoti_proto::bytes::Bytes;
 use remoti_proto::wire::{AudioFrame, Channel, VideoFrame, WireMessage};
 use remoti_proto::{decode_binary, encode_binary};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -26,6 +27,9 @@ pub const VIDEO_QUEUE: usize = 3;
 /// enough that a stalled link never grows latency without bound.
 pub const AUDIO_QUEUE: usize = 8;
 pub const INBOUND_QUEUE: usize = 64;
+/// File transfers are few and long-lived: a small queue of stream pairs is
+/// plenty and keeps a peer from parking streams on us without limit.
+pub const FILE_QUEUE: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +76,8 @@ pub struct RawLink {
     pub audio_tx: mpsc::Sender<Vec<u8>>,
     pub inbound_rx: mpsc::Receiver<(Channel, Vec<u8>)>,
     pub stats_rx: watch::Receiver<TransportStats>,
+    /// File transfers ride their own QUIC streams; the relay has none.
+    pub files: FileStreams,
     /// Cancelling tears the transport down (after flushing control records).
     pub cancel: CancellationToken,
     /// Cancelled by the pump once it has fully shut down.
@@ -83,10 +89,44 @@ pub struct RawLinkPump {
     pub control_rx: mpsc::Receiver<Vec<u8>>,
     pub video_rx: mpsc::Receiver<Vec<u8>>,
     pub audio_rx: mpsc::Receiver<Vec<u8>>,
+    pub file_open_rx: mpsc::Receiver<FileOpenRequest>,
+    pub file_in_tx: mpsc::Sender<FileStream>,
     pub inbound_tx: mpsc::Sender<(Channel, Vec<u8>)>,
     pub stats_tx: watch::Sender<TransportStats>,
     pub cancel: CancellationToken,
     pub done: CancellationToken,
+}
+
+/// A bidirectional stream pair carrying one file transfer.
+pub type FileStream = (SendStream, RecvStream);
+
+/// Reply channel for "open a file stream": `None` means this transport cannot
+/// carry one at all (the relay), which the caller reports as a visible failure.
+pub type FileOpenRequest = oneshot::Sender<Option<FileStream>>;
+
+/// The app-facing ends of the file transfer channels.
+pub struct FileStreams {
+    pub open_tx: mpsc::Sender<FileOpenRequest>,
+    accept: Option<mpsc::Receiver<FileStream>>,
+}
+
+impl FileStreams {
+    fn new(open_tx: mpsc::Sender<FileOpenRequest>, accept_rx: mpsc::Receiver<FileStream>) -> Self {
+        Self { open_tx, accept: Some(accept_rx) }
+    }
+}
+
+impl FileStreams {
+    /// Whether this transport can carry files at all.
+    pub fn is_live(&self) -> bool {
+        !self.open_tx.is_closed()
+    }
+
+    /// Hands the accepted-stream end to the session that owns it; the sender
+    /// keeps `open_tx` so it can still ask for a stream only it may open.
+    pub fn take_accept(&mut self) -> Option<mpsc::Receiver<FileStream>> {
+        self.accept.take()
+    }
 }
 
 /// How long a closing pump may spend flushing queued control records.
@@ -98,6 +138,8 @@ pub fn raw_link(kind: LinkKind, cancel: CancellationToken) -> (RawLink, RawLinkP
     let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE);
     let (inbound_tx, inbound_rx) = mpsc::channel(INBOUND_QUEUE);
     let (stats_tx, stats_rx) = watch::channel(TransportStats::default());
+    let (file_open_tx, file_open_rx) = mpsc::channel(FILE_QUEUE);
+    let (file_in_tx, file_in_rx) = mpsc::channel(FILE_QUEUE);
     let done = CancellationToken::new();
     (
         RawLink {
@@ -107,10 +149,11 @@ pub fn raw_link(kind: LinkKind, cancel: CancellationToken) -> (RawLink, RawLinkP
             audio_tx,
             inbound_rx,
             stats_rx,
+            files: FileStreams::new(file_open_tx, file_in_rx),
             cancel: cancel.clone(),
             done: done.clone(),
         },
-        RawLinkPump { control_rx, video_rx, audio_rx, inbound_tx, stats_tx, cancel, done },
+        RawLinkPump { control_rx, video_rx, audio_rx, file_open_rx, file_in_tx, inbound_tx, stats_tx, cancel, done },
     )
 }
 
@@ -172,6 +215,9 @@ pub struct SecureLink {
     pub kind: LinkKind,
     pub sender: SecureSender,
     pub stats: watch::Receiver<TransportStats>,
+    /// File streams, when the transport has any (QUIC does, the relay does not).
+    /// Taken once by the session via [`SecureLink::take_files`].
+    pub files: Option<FileStreams>,
     pub cancel: CancellationToken,
     done: CancellationToken,
     secrets: Arc<SessionSecrets>,
@@ -190,6 +236,7 @@ impl SecureLink {
                 audio_tx: raw.audio_tx,
             },
             stats: raw.stats_rx,
+            files: Some(raw.files),
             cancel: raw.cancel,
             done: raw.done,
             secrets,
@@ -267,6 +314,12 @@ impl SecureLink {
     /// Next authenticated message; `Err(Closed)` when the transport ends.
     pub async fn recv(&mut self) -> Result<WireMessage, LinkError> {
         self.recv_raw().await
+    }
+
+    /// Hands the file stream channels to the session's transfer manager. Only
+    /// one manager may own them, so this yields the streams exactly once.
+    pub fn take_files(&mut self) -> Option<FileStreams> {
+        self.files.take()
     }
 
     pub fn close(&self) {

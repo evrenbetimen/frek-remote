@@ -71,7 +71,21 @@ async fn run_pump<S>(ws: tokio_tungstenite::WebSocketStream<S>, pump: RawLinkPum
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let RawLinkPump { mut control_rx, mut video_rx, mut audio_rx, inbound_tx, stats_tx, cancel, done } = pump;
+    // The relay carries records only. These two ends are dropped right away so a
+    // file offer fails immediately with "needs a direct connection" instead of
+    // sitting out the stream-open timeout first.
+    let RawLinkPump {
+        mut control_rx,
+        mut video_rx,
+        mut audio_rx,
+        inbound_tx,
+        stats_tx,
+        cancel,
+        done,
+        file_open_rx,
+        file_in_tx,
+    } = pump;
+    drop((file_open_rx, file_in_tx));
     let (mut sink, mut stream) = ws.split();
 
     let writer = async {
