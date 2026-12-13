@@ -406,32 +406,33 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
 
   /// Ranges of NAL payloads (start codes removed) in wire order.
   static func splitAnnexB(_ bytes: [UInt8]) -> [ArraySlice<UInt8>] {
-    var starts: [Int] = []
+    // Both the delimiter's first byte and the payload's first byte per unit: a
+    // payload ends where the *next delimiter* begins, never at its payload.
+    var ranges: [(delimiter: Int, payload: Int)] = []
     var index = 0
     while index + 2 < bytes.count {
       if bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 1 {
-        starts.append(index + 3)
+        ranges.append((index, index + 3))
         index += 3
         continue
       }
       if index + 3 < bytes.count, bytes[index] == 0, bytes[index + 1] == 0, bytes[index + 2] == 0,
         bytes[index + 3] == 1
       {
-        starts.append(index + 4)
+        ranges.append((index, index + 4))
         index += 4
         continue
       }
       index += 1
     }
-    guard !starts.isEmpty else { return [] }
+    guard !ranges.isEmpty else { return [] }
     var units: [ArraySlice<UInt8>] = []
-    for (position, start) in starts.enumerated() {
-      let end = position + 1 < starts.count ? starts[position + 1] : bytes.count
-      // Trim the start code of the next unit (3 or 4 bytes) from this range.
-      var trimmed = end
-      while trimmed > start, bytes[trimmed - 1] == 0 { trimmed -= 1 }
-      guard trimmed > start else { continue }
-      units.append(bytes[start..<trimmed])
+    for (position, range) in ranges.enumerated() {
+      var end = position + 1 < ranges.count ? ranges[position + 1].delimiter : bytes.count
+      // Drop the trailing_zero_8bits that pad a NAL to the next delimiter.
+      while end > range.payload, bytes[end - 1] == 0 { end -= 1 }
+      guard end > range.payload else { continue }
+      units.append(bytes[range.payload..<end])
     }
     return units
   }
