@@ -12,3 +12,8 @@ PRODUCT_BUNDLE_IDENTIFIER = org.frek.remote
 
 // The copyright displayed in application information
 PRODUCT_COPYRIGHT = Copyright © 2026 frek.org. All rights reserved.
+
+// The Rust agent is built by cargo for the build host and embedded in the
+// bundle, so the app has to be built for that same architecture. A universal
+// app needs a lipo'd universal agent first (see RELEASE.md).
+ARCHS = $(NATIVE_ARCH_ACTUAL)
