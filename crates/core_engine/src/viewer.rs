@@ -107,6 +107,10 @@ impl AttemptError {
         match self {
             // The host may be finishing a previous session; worth a retry.
             AttemptError::Rejected(remoti_proto::peer::RejectReason::Busy) => false,
+            // A rate limit is a "come back later", not a verdict: the host's own
+            // budget refills, and a viewer that ends the session here would turn
+            // the host's protection into a connection bug for its own user.
+            AttemptError::Rejected(remoti_proto::peer::RejectReason::RateLimited) => false,
             AttemptError::Rejected(_) | AttemptError::Auth | AttemptError::Handshake(_) => true,
             _ => false,
         }
@@ -696,6 +700,19 @@ fn spawn_audio_player(ui: UiSink, cancel: CancellationToken) -> Result<mpsc::Sen
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's own protection must not read as a verdict to its user: a rate
+    /// limit refills, so the viewer retries; only a rejection that a retry
+    /// cannot fix ends the session.
+    #[test]
+    fn a_rate_limit_is_a_retry_not_a_verdict() {
+        use remoti_proto::peer::RejectReason;
+        assert!(!AttemptError::Rejected(RejectReason::RateLimited).is_final());
+        assert!(!AttemptError::Rejected(RejectReason::Busy).is_final());
+        assert!(AttemptError::Rejected(RejectReason::AuthFailed).is_final());
+        assert!(AttemptError::Rejected(RejectReason::Declined).is_final());
+        assert!(AttemptError::Auth.is_final());
+    }
 
     /// The ladder doubles to a ceiling and then stays: an outage that lasts
     /// minutes must not push the next attempt further out than ten seconds.
