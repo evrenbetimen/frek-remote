@@ -311,8 +311,13 @@ impl SckCapturer {
             chosen.or_else(|| displays.firstObject()).ok_or(CaptureError::Os("no display to capture".into()))?
         };
 
+        // The audio selectors arrived in macOS 13. Check before promising audio:
+        // on Monterey the video path must still work, without audio.
+        // SAFETY: a throwaway configuration object used only for the check.
+        let audio_attached = audio && unsafe { supports_audio(&SCStreamConfiguration::new()) };
+
         let shared = Arc::new(Shared::default());
-        let audio_rx = if audio {
+        let audio_rx = if audio_attached {
             let (tx, rx): (AudioSink, _) = mpsc::sync_channel(16);
             if let Ok(mut slot) = shared.audio.lock() {
                 *slot = Some(tx);
@@ -340,10 +345,7 @@ impl SckCapturer {
             config.setPixelFormat(kCVPixelFormatType_32BGRA);
             config.setShowsCursor(true);
             config.setQueueDepth(3);
-            // The audio selectors arrived in macOS 13. On Monterey the video
-            // path must still work, so audio is simply not attached.
-            let audio = audio && supports_audio(&config);
-            if audio {
+            if audio_attached {
                 // 48 kHz stereo interleaved downstream; excluding our own
                 // process keeps the viewer's playback out of the capture loop.
                 config.setCapturesAudio(true);
@@ -359,7 +361,7 @@ impl SckCapturer {
                     Some(&queue),
                 )
                 .map_err(|e| CaptureError::Os(format!("add stream output: {}", e.localizedDescription())))?;
-            if audio {
+            if audio_attached {
                 stream
                     .addStreamOutput_type_sampleHandlerQueue_error(
                         ProtocolObject::from_ref(&*output),

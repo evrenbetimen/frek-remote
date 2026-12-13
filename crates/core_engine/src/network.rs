@@ -717,14 +717,16 @@ async fn accept_viewer_streams(
             Ok(Ok(streams)) => streams,
             _ => return None,
         };
+        // Bounded: any client can complete the handshake, so a peer that opens a
+        // stream and then stalls must not hold this accept slot.
         let mut tag = [0u8; 1];
-        if recv.read_exact(&mut tag).await.is_err() {
+        if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut tag)).await, Ok(Ok(()))) {
             return None;
         }
         if tag[0] == AUDIO_STREAM_TAG {
             // Tag, then the full four-byte open marker.
             let mut marker = [0u8; 4];
-            if recv.read_exact(&mut marker).await.is_err() {
+            if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut marker)).await, Ok(Ok(()))) {
                 return None;
             }
             audio = Some((send, recv));
@@ -732,7 +734,7 @@ async fn accept_viewer_streams(
         }
         // The control stream's first byte is already part of its zero marker.
         let mut rest = [0u8; 3];
-        if recv.read_exact(&mut rest).await.is_err() {
+        if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut rest)).await, Ok(Ok(()))) {
             return None;
         }
         return Some(((send, recv), audio));

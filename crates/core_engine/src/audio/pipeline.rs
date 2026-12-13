@@ -92,9 +92,15 @@ impl Player {
         if let Some(prev) = self.last_pts_us {
             let mut expected = prev + FRAME_US;
             let mut missing = pts_us.saturating_sub(expected) / FRAME_US;
-            // A long gap means a stalled stream, not loss: resync rather than
-            // synthesising seconds of audio.
-            if missing <= MAX_CONCEAL_RUN {
+            // A long gap means a stalled stream, not loss. Drop this packet and
+            // resync on the next one: concealing a long run is both wrong and
+            // expensive, and pushing the packet now would leave a hole the
+            // decoder has already moved past.
+            if missing > MAX_CONCEAL_RUN {
+                self.last_pts_us = None;
+                return Ok(());
+            }
+            {
                 while missing > 0 {
                     let n = self.decoder.conceal(&mut self.scratch)?;
                     self.jitter.push(expected, self.scratch[..n * self.channels].to_vec());
