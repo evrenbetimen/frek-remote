@@ -67,6 +67,7 @@ class _FrekAppState extends State<FrekApp> {
   DateTime? _sessionStartedAt;
   bool _faultInjected = false;
   bool _audioRequested = false;
+  bool _displayRequested = false;
 
   /// Mirrors every state change into the log (so a scripted run is auditable)
   /// and applies the dev switches once the agent is on the signaling server.
@@ -95,6 +96,12 @@ class _FrekAppState extends State<FrekApp> {
       if (_model.audioReasonFor(SessionRole.host) != null) 'audioReason=${_model.audioReasonFor(SessionRole.host)}',
       'input=${_model.inputForwarded}',
       'control=${_model.canForwardInput ? 'on' : 'off'}',
+      'displays=${_model.displays.length}',
+      if (_model.selectedDisplayId case final id?) 'display=$id',
+      if (_model.displaySwitch case final pending?) 'displaySwitch=${pending.targetId}',
+      if (_model.displaySwitchFailed) 'displaySwitchFailed=true',
+      if (_model.switchingStream) 'streamSwitch=waiting',
+      'clip=${_model.lastClipboard == null ? '-' : '${_model.lastClipboard!.direction.name}:${_model.lastClipboard!.bytes}'}',
     ].join(' ');
     if (snapshot == _lastSnapshot) return;
     _lastSnapshot = snapshot;
@@ -121,6 +128,17 @@ class _FrekAppState extends State<FrekApp> {
         _audioRequested = true;
         _model.setViewerAudio(true);
       }
+    }
+
+    // `--select-display <id>` does exactly what tapping the picker does: it
+    // asks the agent and renders whatever the agent answers.
+    final wantedDisplay = widget.options.selectDisplay;
+    if (wantedDisplay != null &&
+        !_displayRequested &&
+        _model.hostSession?.state == SessionState.connected) {
+      _displayRequested = true;
+      debugPrint('[selfcheck] selecting display $wantedDisplay');
+      _model.selectDisplay(wantedDisplay);
     }
 
     if (_scriptStarted || !_model.signalingConnected) return;

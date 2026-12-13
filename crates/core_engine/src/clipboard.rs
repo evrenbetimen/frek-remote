@@ -160,11 +160,16 @@ mod tests {
 /// Watches the local pasteboard and sends changes, while applying what the peer
 /// sends. `may_send` gates the outbound direction (the viewer only sends while
 /// the host has granted control); the inbound direction always applies.
+///
+/// `ui` and `role` are only for the `clipboard` event: it is emitted from the
+/// send future itself, so a value that timed out is never reported as sent.
 pub fn spawn_watcher(
     sender: crate::transport::SecureSender,
     cancel: tokio_util::sync::CancellationToken,
     gate: std::sync::Arc<std::sync::Mutex<Gate>>,
     may_send: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ui: crate::ipc::UiSink,
+    role: crate::ipc::SessionRole,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     // The watcher is a plain thread, so it has no runtime of its own; the
     // caller's handle is how it sends without blocking on the link.
@@ -201,14 +206,21 @@ pub fn spawn_watcher(
             tick = now;
             let due = gate.lock().ok().and_then(|mut g| g.due(now));
             if let Some(text) = due {
-                tracing::debug!(bytes = text.len(), "clipboard sent");
+                let bytes = text.len() as u32;
+                tracing::debug!(bytes, "clipboard sent");
                 let msg = remoti_proto::wire::WireMessage::Clipboard { text };
                 // Send from this thread with a short-lived runtime handle so a
                 // slow link never blocks the UI or the capture path.
                 let sender = sender.clone();
+                let ui = ui.clone();
                 handle.spawn(async move {
-                    if tokio::time::timeout(std::time::Duration::from_secs(2), sender.send(&msg)).await.is_err() {
-                        tracing::debug!("clipboard send timed out");
+                    match tokio::time::timeout(std::time::Duration::from_secs(2), sender.send(&msg)).await {
+                        Ok(Ok(())) => ui.event(crate::ipc::UiEvent::Clipboard {
+                            role,
+                            direction: crate::ipc::ClipboardDirection::Sent,
+                            bytes,
+                        }),
+                        _ => tracing::debug!("clipboard send timed out"),
                     }
                 });
             }

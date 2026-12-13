@@ -101,6 +101,15 @@ pub enum SessionState {
     Ended,
 }
 
+/// Which way a clipboard value travelled, from the reporting machine's side:
+/// `sent` left this machine, `received` arrived on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClipboardDirection {
+    Sent,
+    Received,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type")]
 pub enum UiEvent {
@@ -143,6 +152,18 @@ pub enum UiEvent {
     },
     #[serde(rename = "control")]
     Control { allowed: bool },
+    /// One clipboard value that actually crossed this link. Emitted after the
+    /// send completed or after an incoming value was written, never when a
+    /// value was merely offered, so a shell can show direction and time without
+    /// claiming a transfer that did not happen.
+    #[serde(rename = "clipboard")]
+    Clipboard {
+        /// The side of the session that did it; a machine can host and view at
+        /// once.
+        role: SessionRole,
+        direction: ClipboardDirection,
+        bytes: u32,
+    },
     /// Displays the host can capture, and the one currently selected. Sent when
     /// hosting starts and whenever the selection changes.
     #[serde(rename = "displays")]
@@ -441,5 +462,30 @@ mod tests {
 
         let command: UiCommand = serde_json::from_str("{\"type\":\"host.selectDisplay\",\"id\":7}").unwrap();
         assert!(matches!(command, UiCommand::HostSelectDisplay { id: 7 }));
+    }
+
+    /// The clipboard indicator is only as honest as this event: it has to name
+    /// the side, the direction and the size the shell renders.
+    #[test]
+    fn clipboard_event_names_side_direction_and_bytes() {
+        let json = serde_json::to_value(UiEvent::Clipboard {
+            role: SessionRole::Viewer,
+            direction: ClipboardDirection::Received,
+            bytes: 42,
+        })
+        .unwrap();
+        assert_eq!(json["type"], "clipboard");
+        assert_eq!(json["role"], "viewer");
+        assert_eq!(json["direction"], "received");
+        assert_eq!(json["bytes"], 42);
+
+        let sent = serde_json::to_value(UiEvent::Clipboard {
+            role: SessionRole::Host,
+            direction: ClipboardDirection::Sent,
+            bytes: 7,
+        })
+        .unwrap();
+        assert_eq!(sent["direction"], "sent");
+        assert_eq!(sent["role"], "host");
     }
 }

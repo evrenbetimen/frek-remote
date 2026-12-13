@@ -23,7 +23,7 @@ use crate::congestion::{RateConfig, RateController, RateSample};
 use crate::encoder::{self, CodecPreference};
 use crate::handshake::{self, HandshakeError};
 use crate::input::{InputInjector, InputPolicy, InputSanitizer, RetryingInjector, SafeEvent};
-use crate::ipc::{SessionRole, SessionState, UiEvent, UiSink};
+use crate::ipc::{ClipboardDirection, SessionRole, SessionState, UiEvent, UiSink};
 use crate::network::{self, HostCertificate};
 use crate::relay;
 use crate::router::{Route, SessionInbox};
@@ -350,9 +350,14 @@ async fn stream_loop(
     // always sends; whatever the viewer sends is applied locally.
     let clip_gate = Arc::new(std::sync::Mutex::new(crate::clipboard::Gate::default()));
     let clip_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    if let Err(e) =
-        crate::clipboard::spawn_watcher(link.sender.clone(), ctx.cancel.clone(), clip_gate.clone(), clip_allowed)
-    {
+    if let Err(e) = crate::clipboard::spawn_watcher(
+        link.sender.clone(),
+        ctx.cancel.clone(),
+        clip_gate.clone(),
+        clip_allowed,
+        ctx.ui.clone(),
+        SessionRole::Host,
+    ) {
         debug!(error = %e, "clipboard watcher did not start");
     }
 
@@ -377,18 +382,31 @@ async fn stream_loop(
             _ = display_rx.changed() => {
                 let wanted = crate::capture::resolve_display(display_rx.borrow().to_owned());
                 if wanted == display {
+                    // Already capturing it, or the requested id resolved to the
+                    // primary display it is already on. Answer anyway: the
+                    // shell waits on this event to know the selection did not
+                    // move, instead of showing "switching" forever.
+                    ctx.ui.event(UiEvent::Displays {
+                        displays: display_list(),
+                        selected: display.unwrap_or_default(),
+                    });
                     continue;
                 }
                 info!(?wanted, "switching captured display");
-                params.stop.store(true, Ordering::Relaxed);
-                params = StreamParams::new(
+                // Start the new capture before stopping the old one. Stopping
+                // first means a failed switch ends the session with no frames
+                // to fall back to; this way the current display keeps
+                // streaming and the shell is told the selection stayed put.
+                let next = StreamParams::new(
                     params.bitrate_bps.load(Ordering::Relaxed),
                     params.fps.load(Ordering::Relaxed),
                 );
                 let (tx, rx) = mpsc::channel(stream::OUTPUT_QUEUE);
-                match stream::spawn(ctx.capture, codec, params.clone(), tx, true, wanted) {
+                match stream::spawn(ctx.capture, codec, next.clone(), tx, true, wanted) {
                     Ok(_) => {
+                        params.stop.store(true, Ordering::Relaxed);
                         frames_rx = rx;
+                        params = next;
                         display = wanted;
                         params.request_keyframe();
                         ctx.ui.event(UiEvent::Displays {
@@ -398,6 +416,10 @@ async fn stream_loop(
                     }
                     Err(e) => {
                         warn!(error = %e, "could not open the selected display; keeping the current one");
+                        ctx.ui.event(UiEvent::Displays {
+                            displays: display_list(),
+                            selected: display.unwrap_or_default(),
+                        });
                     }
                 }
             }
@@ -440,6 +462,11 @@ async fn stream_loop(
                         if let Ok(mut gate) = clip_gate.lock() {
                             gate.mark_applied(&text);
                         }
+                        ctx.ui.event(UiEvent::Clipboard {
+                            role: SessionRole::Host,
+                            direction: ClipboardDirection::Received,
+                            bytes: text.len() as u32,
+                        });
                     }
                     WireMessage::ReceiverReport { frames_dropped, decode_queue, .. } => last_report = (frames_dropped, decode_queue),
                     WireMessage::Ping { nonce, sent_us } => link.sender.send(&WireMessage::Pong { nonce, sent_us }).await?,

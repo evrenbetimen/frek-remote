@@ -29,7 +29,12 @@ Commands: `host.start`, `host.stop`, `host.rotatePassword`, `host.setControl`, `
 `permissions.check`, `permissions.request`, `shutdown`.
 
 Events: `ready`, `signaling`, `host.ready`, `host.stopped`, `session`, `video.config`, `control`,
-`stats`, `permissions`, `error`.
+`displays`, `clipboard`, `audio`, `stats`, `permissions`, `input.available`, `error`.
+
+Three of those exist so a shell never has to guess: `displays` (what the host can capture and which
+one it is capturing, re-announced after every selection change), `clipboard` (one value that actually
+crossed the link, with its direction and size), and `input.available` (whether this machine can inject
+remote input at all).
 
 The shell must supply the rest itself: decoding, video flow control, macOS TCC prompting,
 settings persistence, and a peer list. The JS shell does this in

@@ -11,6 +11,7 @@ import 'package:frek_app/src/agent/video_decoder.dart';
 import 'package:frek_app/src/launch_options.dart';
 import 'package:frek_app/src/state/settings.dart';
 import 'package:frek_app/src/ui/app.dart';
+import 'package:frek_app/src/ui/widgets/stage.dart';
 
 class StubTransport implements AgentTransport {
   final StreamController<UiEvent> eventsCtrl = StreamController<UiEvent>.broadcast();
@@ -257,7 +258,9 @@ void main() {
     // Clicking takes the keyboard: the remote sees a press and a release.
     await tester.tap(find.byType(Texture));
     await tester.pumpAndSettle();
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+
+    // Functional keys still travel as key codes, so shortcuts work.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
     await tester.pumpAndSettle();
 
     final events = transport.sent
@@ -266,7 +269,35 @@ void main() {
         .toList();
     expect(events, contains(equals({'mouseButton': {'button': 'left', 'down': true}})));
     expect(events, contains(equals({'mouseButton': {'button': 'left', 'down': false}})));
-    expect(events, contains(equals({'key': {'code': 'KeyA', 'down': true}})));
-    expect(events, contains(equals({'key': {'code': 'KeyA', 'down': false}})));
+    expect(events, contains(equals({'key': {'code': 'ArrowLeft', 'down': true}})));
+    expect(events, contains(equals({'key': {'code': 'ArrowLeft', 'down': false}})));
+
+    // A printable key is not a key code any more: it goes through the platform
+    // text input, which is what makes dead keys and non-Latin layouts work.
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyA);
+    await tester.pumpAndSettle();
+    expect(
+      transport.sent
+          .where((c) => c['type'] == 'viewer.input')
+          .map((c) => c['event'])
+          .where((e) => e is Map && e.containsKey('key')),
+      isNot(contains(equals({'key': {'code': 'KeyA', 'down': true}}))),
+    );
+
+    // What the input method commits is what the remote receives, as text.
+    await tester.enterText(find.byKey(remoteTextSurfaceKey), 'çğıöşü');
+    await tester.pumpAndSettle();
+    expect(
+      transport.sent
+          .where((c) => c['type'] == 'viewer.input')
+          .map((c) => c['event']),
+      contains(equals({'text': {'text': 'çğıöşü'}})),
+    );
+
+    // With control revoked the editable surface is gone again, so the local
+    // window keeps its own keys.
+    transport.emit(const ControlEvent(allowed: false));
+    await tester.pumpAndSettle();
+    expect(find.byKey(remoteTextSurfaceKey), findsNothing);
   });
 }

@@ -145,6 +145,30 @@ class AppError {
   final String message;
 }
 
+/// The last clipboard value that really crossed the link, as the agent reported
+/// it. The shell never raises this on its own: no event, no indicator.
+class ClipboardTransfer {
+  const ClipboardTransfer({
+    required this.role,
+    required this.direction,
+    required this.bytes,
+    required this.at,
+  });
+
+  final SessionRole role;
+  final ClipboardDirection direction;
+  final int bytes;
+  final DateTime at;
+}
+
+/// A display the host was asked to switch to and has not answered yet.
+class DisplaySwitch {
+  const DisplaySwitch({required this.targetId, required this.at});
+
+  final int targetId;
+  final DateTime at;
+}
+
 class AppModel extends ChangeNotifier {
   AppModel({
     required AgentTransportFactory transportFactory,
@@ -202,6 +226,8 @@ class AppModel extends ChangeNotifier {
   int _framesDropped = 0;
   int _unreportedDrops = 0;
   VideoDecoder? _decoder;
+  VideoDecoder? _retiredDecoder;
+  int? _incomingTextureId;
   int? _videoTextureId;
   int _decodedFrames = 0;
   int _decoderWidth = 0;
@@ -216,6 +242,15 @@ class AppModel extends ChangeNotifier {
   int _keyframeRequests = 0;
   bool _sawKeyframe = false;
   bool _disposed = false;
+  List<RemoteDisplay> _displays = const <RemoteDisplay>[];
+  int? _selectedDisplay;
+  DisplaySwitch? _displaySwitch;
+  Timer? _displaySwitchTimer;
+  String? _displaySwitchNote;
+  bool _displaySwitchFailed = false;
+  ClipboardTransfer? _lastClipboard;
+  int _clipboardTransfers = 0;
+  DateTime? _streamSwitchAt;
 
   AgentTransportState get agentState => _agentState;
   bool get agentReady => _agentState == AgentTransportState.running;
@@ -302,6 +337,43 @@ class AppModel extends ChangeNotifier {
   /// Frames the platform decoder actually produced.
   int get decodedFrames => _decodedFrames;
 
+  /// Displays the agent said it can capture, and the one it is capturing now.
+  /// Both come straight from the `displays` event; nothing here is invented.
+  List<RemoteDisplay> get displays => _displays;
+
+  int? get selectedDisplayId => _selectedDisplay;
+
+  RemoteDisplay? get selectedDisplay {
+    for (final display in _displays) {
+      if (display.id == _selectedDisplay) return display;
+    }
+    return null;
+  }
+
+  /// The switch this machine asked for and the agent has not answered, or
+  /// `null` when the shell is not waiting on one.
+  DisplaySwitch? get displaySwitch => _displaySwitch;
+
+  /// What the last switch resolved to, in words the panel can show.
+  String? get displaySwitchNote => _displaySwitchNote;
+
+  /// True when the agent's answer was a different display than the one asked
+  /// for: the selection did not move.
+  bool get displaySwitchFailed => _displaySwitchFailed;
+
+  /// The last clipboard transfer the agent reported, or `null` when none has
+  /// happened in this session.
+  ClipboardTransfer? get lastClipboard => _lastClipboard;
+
+  int get clipboardTransfers => _clipboardTransfers;
+
+  /// True between a mid-session stream reconfiguration (a display switch on the
+  /// host side) and the first frame of the new stream. The stage keeps painting
+  /// the last frame meanwhile instead of going blank.
+  bool get switchingStream => _streamSwitchAt != null;
+
+  DateTime? get streamSwitchAt => _streamSwitchAt;
+
   /// Decoded dimensions (fall back to the negotiated ones while waiting).
   int get decodedWidth => _decoderWidth == 0 ? _stream.width : _decoderWidth;
 
@@ -378,6 +450,48 @@ class AppModel extends ChangeNotifier {
     _send(UiCommand.hostSetControl(allowed: allowed));
     _note(allowed ? 'Uzak kontrol açık' : 'Yalnızca izleme modu', ActivityKind.info);
     notifyListeners();
+  }
+
+  /// Asks the agent to capture another display. The picker renders the agent's
+  /// `displays` answer, so the selection moves only when it does — the request
+  /// itself is never painted as if it had already happened.
+  void selectDisplay(int id) {
+    if (!hosting) return;
+    if (_hostSession?.state != SessionState.connected) {
+      _note('Ekran değişikliği için bağlı bir izleyici gerekiyor', ActivityKind.warn);
+      notifyListeners();
+      return;
+    }
+    if (_displaySwitch != null) return;
+    if (id == _selectedDisplay) return;
+    _displaySwitch = DisplaySwitch(targetId: id, at: _clock());
+    _displaySwitchNote = 'Ekran değiştiriliyor…';
+    _displaySwitchFailed = false;
+    _send(UiCommand.hostSelectDisplay(id: id));
+    _note(
+      'Ekran değişikliği istendi: ${_displayName(id)} · yeni akışın anahtar karesi bekleniyor',
+      ActivityKind.info,
+    );
+    _displaySwitchTimer?.cancel();
+    // The answer is the `displays` event. This only stops a silent agent from
+    // leaving the panel spinning forever, and says exactly that.
+    _displaySwitchTimer = Timer(const Duration(seconds: 10), () {
+      if (_displaySwitch == null) return;
+      _displaySwitch = null;
+      _displaySwitchFailed = true;
+      _displaySwitchNote = 'Ajan ekran değişikliğini yanıtlamadı';
+      _note('Ekran değişikliğine yanıt gelmedi', ActivityKind.warn);
+      notifyListeners();
+    });
+    notifyListeners();
+  }
+
+  String _displayName(int? id) {
+    if (id == null) return 'bilinmeyen ekran';
+    for (final display in _displays) {
+      if (display.id == id) return display.name;
+    }
+    return 'Ekran $id';
   }
 
   /// Returns `null` on success or a message describing why the input is invalid.
@@ -556,6 +670,7 @@ class AppModel extends ChangeNotifier {
         _audioEnabled.remove(SessionRole.host);
         _audioCapturing.remove(SessionRole.host);
         _audioReason.remove(SessionRole.host);
+        _clearDisplays();
         _note('Erişim kapatıldı', ActivityKind.info);
       case SessionEvent(:final role, :final state, :final peer, :final transport, :final reason):
         _applySession(role: role, state: state, peer: peer, transport: transport, reason: reason);
@@ -569,6 +684,49 @@ class AppModel extends ChangeNotifier {
         final revoked = _remoteControlAllowed == true && !allowed;
         _remoteControlAllowed = allowed;
         if (revoked) releaseRemoteInput();
+      case DisplaysEvent(:final displays, :final selected):
+        final previous = _selectedDisplay;
+        _displays = displays;
+        _selectedDisplay = selected;
+        final pending = _displaySwitch;
+        if (pending != null) {
+          // The agent re-announces the list after every change, so this event is
+          // the answer: the selection it names is the one being captured now.
+          _displaySwitchTimer?.cancel();
+          _displaySwitchTimer = null;
+          _displaySwitch = null;
+          if (selected == pending.targetId) {
+            _displaySwitchFailed = false;
+            _displaySwitchNote = 'Ekran değişti: ${_displayName(selected)}';
+            _note('Ekran değişti · ${_displayName(selected)}', ActivityKind.good);
+          } else {
+            _displaySwitchFailed = true;
+            _displaySwitchNote = 'Ekran seçilemedi; ${_displayName(selected)} sürüyor';
+            _note(
+              'Ekran değiştirilemedi · ${_displayName(pending.targetId)} açılamadı, '
+              '${_displayName(selected)} sürüyor',
+              ActivityKind.warn,
+            );
+          }
+        } else if (previous != null && previous != selected) {
+          _displaySwitchNote = 'Ekran değişti: ${_displayName(selected)}';
+          _note('Ekran değişti · ${_displayName(selected)}', ActivityKind.info);
+        } else if (displays.length <= 1) {
+          _displaySwitchNote = 'Tek etkin ekran var; seçim değişmiyor.';
+        }
+      case ClipboardEvent(:final role, :final direction, :final bytes):
+        _lastClipboard = ClipboardTransfer(
+          role: role,
+          direction: direction,
+          bytes: bytes,
+          at: _clock(),
+        );
+        _clipboardTransfers++;
+        _note(
+          'Pano · ${direction == ClipboardDirection.sent ? 'gönderildi' : 'alındı'} '
+          '· $bytes bayt · ${_roleLabel(role)}',
+          ActivityKind.info,
+        );
       case InputAvailableEvent(:final available, :final reason):
         _hostInputUnavailable = !available;
         if (!available) {
@@ -675,6 +833,7 @@ class AppModel extends ChangeNotifier {
           _stream = StreamStats.empty;
           _sawKeyframe = false;
           _remoteControlAllowed = null;
+          _lastClipboard = null;
           unawaited(_stopDecoder());
         }
     }
@@ -707,9 +866,30 @@ class AppModel extends ChangeNotifier {
   /// Builds the platform decoder for the negotiated stream. Without a factory
   /// (tests) or without a platform decoder, frames are only counted.
   Future<void> _startDecoder({required String codec, required int width, required int height}) async {
-    await _stopDecoder();
     final factory = _decoderFactory;
     if (factory == null || _disposed) return;
+    // A configuration arriving inside a live session means the host restarted
+    // capture (it switched displays). Blanking the stage until the new stream's
+    // keyframe arrives would look like a dead session, so the old decoder and
+    // its last picture stay up until the new one paints.
+    final previous = _decoder;
+    final keepLastFrame = previous != null && _videoTextureId != null;
+    if (keepLastFrame) {
+      _decoder = null;
+      _retiredDecoder = previous;
+
+      _streamSwitchAt = _clock();
+      _pendingFrames.clear();
+      _inFlight = 0;
+      _note(
+        'Yeni akış yapılandırıldı ($codec ${width}x$height) · son kare korunuyor, '
+        'anahtar kare bekleniyor',
+        ActivityKind.info,
+      );
+      notifyListeners();
+    } else {
+      await _stopDecoder();
+    }
     final generation = _decoderGeneration;
     try {
       final decoder = await factory(codec: codec, width: width, height: height);
@@ -722,17 +902,24 @@ class AppModel extends ChangeNotifier {
       }
       if (decoder == null) {
         _note('Bu platformda video çözücü yok; kareler yalnızca sayılıyor', ActivityKind.warn);
+        if (keepLastFrame) await _releaseRetiredFrame();
         notifyListeners();
         return;
       }
       _decoder = decoder;
-      _videoTextureId = decoder.textureId;
+      if (keepLastFrame) {
+        // Painted only once it decodes, so the switch never shows a blank frame.
+        _incomingTextureId = decoder.textureId;
+      } else {
+        _videoTextureId = decoder.textureId;
+      }
       _decodedFrames = 0;
       _subscriptions.add(
         decoder.frames.listen((report) {
           _decodedFrames = report.frames;
           if (report.width > 0) _decoderWidth = report.width;
           if (report.height > 0) _decoderHeight = report.height;
+          if (report.frames > 0) _promoteIncomingFrame();
           notifyListeners();
         }),
       );
@@ -758,6 +945,7 @@ class AppModel extends ChangeNotifier {
       }
     } on Object catch (error) {
       _note('Video çözücü başlatılamadı: $error', ActivityKind.error);
+      if (keepLastFrame) await _releaseRetiredFrame();
     } finally {
       if (!_disposed) notifyListeners();
     }
@@ -765,13 +953,44 @@ class AppModel extends ChangeNotifier {
 
   Future<void> _stopDecoder() async {
     final decoder = _decoder;
+    final retired = _retiredDecoder;
     _decoder = null;
+    _retiredDecoder = null;
+
+    _incomingTextureId = null;
+    _streamSwitchAt = null;
     _decoderGeneration++;
     _pendingFrames.clear();
     _videoTextureId = null;
     _decodedFrames = 0;
     _inFlight = 0;
     if (decoder != null) await decoder.dispose();
+    if (retired != null) await retired.dispose();
+  }
+
+  /// Swaps the stage onto the new stream's texture once it has a picture, and
+  /// retires the frame that was kept up during the switch.
+  void _promoteIncomingFrame() {
+    final incoming = _incomingTextureId;
+    if (incoming == null) return;
+    _incomingTextureId = null;
+    _videoTextureId = incoming;
+    _streamSwitchAt = null;
+    final retired = _retiredDecoder;
+    _retiredDecoder = null;
+
+    if (retired != null) unawaited(retired.dispose());
+    _note('Yeni akıştan ilk kare geldi', ActivityKind.good);
+  }
+
+  /// Drops the kept frame when there is nothing to switch to.
+  Future<void> _releaseRetiredFrame() async {
+    final retired = _retiredDecoder;
+    _retiredDecoder = null;
+
+    _streamSwitchAt = null;
+    _videoTextureId = null;
+    if (retired != null) await retired.dispose();
   }
 
   void _submitToDecoder(VideoFrame frame) {
@@ -850,8 +1069,20 @@ class AppModel extends ChangeNotifier {
     _unreportedDrops = 0;
   }
 
+  void _clearDisplays() {
+    _displays = const <RemoteDisplay>[];
+    _selectedDisplay = null;
+    _displaySwitch = null;
+    _displaySwitchNote = null;
+    _displaySwitchFailed = false;
+    _displaySwitchTimer?.cancel();
+    _displaySwitchTimer = null;
+  }
+
   void _resetSessionState() {
     releaseRemoteInput();
+    _clearDisplays();
+    _lastClipboard = null;
     _viewerSession = null;
     _hostSession = null;
     _remoteControlAllowed = null;
@@ -885,6 +1116,7 @@ class AppModel extends ChangeNotifier {
     releaseRemoteInput();
     _disposed = true;
     _reportTimer?.cancel();
+    _displaySwitchTimer?.cancel();
     for (final sub in _subscriptions) {
       unawaited(sub.cancel());
     }

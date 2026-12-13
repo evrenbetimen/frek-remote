@@ -128,4 +128,93 @@ void main() {
     expect(linkKindLabel(LinkKind.relay), contains('Relay'));
     expect(linkKindLabel(null), contains('Unknown'));
   });
+
+  group('displays and clipboard events', () {
+    test('a displays event carries the agent ids and the selection it made', () {
+      final event = UiEvent.parse({
+        'type': 'displays',
+        'displays': [
+          {
+            'id': 69733412,
+            'name': 'Built-in Retina Display',
+            'width': 3024,
+            'height': 1964,
+            'primary': true,
+          },
+          {
+            'id': 724001,
+            'name': 'DELL U2720Q',
+            'width': 1920,
+            'height': 1080,
+            'primary': false,
+          },
+        ],
+        'selected': 724001,
+      })! as DisplaysEvent;
+      expect(event.displays, hasLength(2));
+      expect(event.displays.first.name, 'Built-in Retina Display');
+      expect(event.displays.first.primary, isTrue);
+      expect(event.displays.last.width, 1920);
+      expect(event.selected, 724001);
+    });
+
+    test('an unknown selection still parses, so the panel can say so', () {
+      final event = UiEvent.parse({
+        'type': 'displays',
+        'displays': [
+          {'id': 1, 'name': 'Only', 'width': 100, 'height': 50, 'primary': true},
+        ],
+        'selected': 999,
+      })! as DisplaysEvent;
+      expect(event.selected, 999);
+    });
+
+    test('malformed display entries are dropped, not fatal', () {
+      final event = UiEvent.parse({
+        'type': 'displays',
+        'displays': [
+          {'name': 'no id'},
+          {'id': 4, 'name': 'Kept', 'width': 800, 'height': 600, 'primary': false},
+        ],
+        'selected': 4,
+      })! as DisplaysEvent;
+      expect(event.displays.single.id, 4);
+    });
+
+    test('clipboard events name direction and size, and need both', () {
+      final received = UiEvent.parse({
+        'type': 'clipboard',
+        'role': 'viewer',
+        'direction': 'received',
+        'bytes': 21,
+      })! as ClipboardEvent;
+      expect(received.role, SessionRole.viewer);
+      expect(received.direction, ClipboardDirection.received);
+      expect(received.bytes, 21);
+
+      final sent = UiEvent.parse({
+        'type': 'clipboard',
+        'role': 'host',
+        'direction': 'sent',
+        'bytes': 8,
+      })! as ClipboardEvent;
+      expect(sent.direction, ClipboardDirection.sent);
+
+      expect(
+        UiEvent.parse({'type': 'clipboard', 'role': 'viewer', 'bytes': 3}),
+        isNull,
+      );
+      expect(
+        UiEvent.parse({'type': 'clipboard', 'role': 'viewer', 'direction': 'sideways'}),
+        isNull,
+      );
+    });
+
+    test('selectDisplay is the command the agent parses', () {
+      expect(UiCommand.hostSelectDisplay(id: 69733412), {
+        'type': 'host.selectDisplay',
+        'id': 69733412,
+      });
+    });
+  });
 }
