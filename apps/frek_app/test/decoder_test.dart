@@ -202,4 +202,78 @@ void main() {
     expect(decoder!.disposed, isTrue);
     expect(model.videoTextureId, isNull);
   });
+
+  AppModel modelWithPendingFactory(
+    FakeTransport transport,
+    Future<VideoDecoder?> Function() factory,
+  ) {
+    final local = AppModel(
+      transportFactory: (_) => transport,
+      settings: MemorySettings(),
+      peers: MemoryPeers(),
+      decoderFactory: ({required codec, required width, required height}) => factory(),
+    );
+    addTearDown(local.dispose);
+    return local;
+  }
+
+  test('a keyframe arriving while the decoder is created is decoded when it is ready', () async {
+    final gate = Completer<VideoDecoder?>();
+    final localTransport = FakeTransport();
+    final created = FakeDecoder();
+    final local = modelWithPendingFactory(localTransport, () => gate.future);
+    await local.initialize();
+    local.connect(deviceId: '123456789', password: 'ABCD2345');
+    localTransport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+    await Future<void>.delayed(Duration.zero);
+
+    localTransport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1920, height: 1080, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    expect(local.videoTextureId, isNull);
+
+    localTransport.pushVideo(frame());
+    await Future<void>.delayed(Duration.zero);
+
+    gate.complete(created);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(local.videoTextureId, 7);
+    expect(created.pushed, hasLength(1));
+  });
+
+  test('a decoder that finishes creating after the session ended is disposed', () async {
+    final gate = Completer<VideoDecoder?>();
+    final localTransport = FakeTransport();
+    final created = FakeDecoder();
+    final local = modelWithPendingFactory(localTransport, () => gate.future);
+    await local.initialize();
+    local.connect(deviceId: '123456789', password: 'ABCD2345');
+    localTransport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.connected));
+    await Future<void>.delayed(Duration.zero);
+
+    localTransport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1920, height: 1080, fps: 30),
+    );
+    await Future<void>.delayed(Duration.zero);
+    localTransport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.ended));
+    await Future<void>.delayed(Duration.zero);
+
+    gate.complete(created);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(created.disposed, isTrue);
+    expect(local.videoTextureId, isNull);
+  });
+
+  test('an ended viewer session does not hide an active sharing session', () async {
+    transport.emit(
+      const VideoConfigEvent(codec: 'hev1.1.6.L153.B0', width: 1280, height: 720, fps: 30),
+    );
+    transport.emit(const SessionEvent(role: SessionRole.viewer, state: SessionState.ended));
+    transport.emit(const SessionEvent(role: SessionRole.host, state: SessionState.connected));
+    await Future<void>.delayed(Duration.zero);
+
+    expect(model.session?.role, SessionRole.host);
+    expect(model.session?.state, SessionState.connected);
+  });
 }

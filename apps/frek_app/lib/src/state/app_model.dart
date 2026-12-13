@@ -203,6 +203,8 @@ class AppModel extends ChangeNotifier {
   int _decoderWidth = 0;
   int _decoderHeight = 0;
   int _inFlight = 0;
+  VideoFrame? _pendingFrame;
+  int _decoderGeneration = 0;
   DateTime? _lastKeyframeRequest;
   int _keyframeRequests = 0;
   bool _sawKeyframe = false;
@@ -222,9 +224,16 @@ class AppModel extends ChangeNotifier {
   HostPhase get hostPhase => _hostPhase;
   HostInfo? get host => _host;
   bool get allowControl => _allowControl;
-  /// The session the stage should narrate: a viewer session wins because that
-  /// is the one carrying video.
-  SessionInfo? get session => _viewerSession ?? _hostSession;
+  /// The session the stage should narrate: an active viewer session wins
+  /// because that is the one carrying video, but an ended one must not hide an
+  /// active sharing session.
+  SessionInfo? get session {
+    final viewer = _viewerSession;
+    final host = _hostSession;
+    if (viewer != null && viewer.state != SessionState.ended) return viewer;
+    if (host != null && host.state != SessionState.ended) return host;
+    return viewer ?? host;
+  }
   SessionInfo? get hostSession => _hostSession;
   SessionInfo? get viewerSession => _viewerSession;
 
@@ -575,8 +584,8 @@ class AppModel extends ChangeNotifier {
   }
 
   void _onVideo(VideoFrame frame) {
-    // Nothing decodes these access units yet, so the shell's job is to keep
-    // the pipe drained and report honest numbers back to the agent.
+    // Counters come from the wire; decoded pictures come from the decoder, so a
+    // missing decoder never inflates the stream numbers.
     if (!_sawKeyframe) {
       if (!frame.keyframe) {
         _framesDropped++;
@@ -603,9 +612,17 @@ class AppModel extends ChangeNotifier {
   Future<void> _startDecoder({required String codec, required int width, required int height}) async {
     await _stopDecoder();
     final factory = _decoderFactory;
-    if (factory == null) return;
+    if (factory == null || _disposed) return;
+    final generation = _decoderGeneration;
     try {
       final decoder = await factory(codec: codec, width: width, height: height);
+      // The session may have ended (or a newer configuration may have arrived)
+      // while the platform surface was being created: never install a decoder
+      // for a session that is gone.
+      if (generation != _decoderGeneration || _disposed) {
+        await decoder?.dispose();
+        return;
+      }
       if (decoder == null) {
         _note('Bu platformda video çözücü yok; kareler yalnızca sayılıyor', ActivityKind.warn);
         notifyListeners();
@@ -634,16 +651,23 @@ class AppModel extends ChangeNotifier {
             : 'Video çözücü hazır (kare sayacı)',
         ActivityKind.good,
       );
+      // A keyframe that arrived while the surface was being created is decoded
+      // now, so the first picture does not wait for the next periodic keyframe.
+      final pending = _pendingFrame;
+      _pendingFrame = null;
+      if (pending != null) _submitToDecoder(pending);
     } on Object catch (error) {
       _note('Video çözücü başlatılamadı: $error', ActivityKind.error);
     } finally {
-      notifyListeners();
+      if (!_disposed) notifyListeners();
     }
   }
 
   Future<void> _stopDecoder() async {
     final decoder = _decoder;
     _decoder = null;
+    _decoderGeneration++;
+    _pendingFrame = null;
     _videoTextureId = null;
     _decodedFrames = 0;
     _inFlight = 0;
@@ -652,7 +676,12 @@ class AppModel extends ChangeNotifier {
 
   void _submitToDecoder(VideoFrame frame) {
     final decoder = _decoder;
-    if (decoder == null) return;
+    if (decoder == null) {
+      // Hold the keyframe that turned up while the decoder was being created;
+      // without parameter sets a delta frame is useless anyway.
+      if (frame.keyframe) _pendingFrame = frame;
+      return;
+    }
     // Pull-style window: never let the decoder build a backlog.
     if (_inFlight >= 2) {
       _framesDropped++;
