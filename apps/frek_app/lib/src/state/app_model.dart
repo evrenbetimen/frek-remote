@@ -204,6 +204,7 @@ class AppModel extends ChangeNotifier {
   int _decoderHeight = 0;
   int _inFlight = 0;
   DateTime? _lastKeyframeRequest;
+  int _keyframeRequests = 0;
   bool _sawKeyframe = false;
   bool _disposed = false;
 
@@ -238,6 +239,9 @@ class AppModel extends ChangeNotifier {
   String? get serverError => _serverError;
   bool get hosting => _hostPhase == HostPhase.live;
   int get framesDropped => _framesDropped;
+
+  /// Keyframes this shell has asked the agent for (decode errors and the button).
+  int get keyframeRequests => _keyframeRequests;
 
   /// Texture id of the painted remote image, or `null` while no decoder is up.
   int? get videoTextureId => _videoTextureId;
@@ -376,6 +380,7 @@ class AppModel extends ChangeNotifier {
   }
 
   void requestKeyframe() {
+    _keyframeRequests++;
     _send(UiCommand.viewerRequestKeyframe());
     _note('Anahtar kare istendi', ActivityKind.info);
   }
@@ -673,6 +678,7 @@ class AppModel extends ChangeNotifier {
     final last = _lastKeyframeRequest;
     if (last != null && now.difference(last) < const Duration(milliseconds: 250)) return;
     _lastKeyframeRequest = now;
+    _keyframeRequests++;
     _send(UiCommand.viewerRequestKeyframe());
   }
 

@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -92,20 +91,41 @@ VideoFrame frame({bool keyframe = true, int bytes = 900}) => VideoFrame(
   data: Uint8List(bytes),
 );
 
+class MemorySettings implements SignalingSettings {
+  String url = 'ws://127.0.0.1:8787/ws';
+
+  @override
+  Future<String> loadSignalingUrl() async => url;
+
+  @override
+  Future<void> saveSignalingUrl(String value) async => url = value;
+}
+
+class MemoryPeers implements PeerHistory {
+  List<RecentPeer> peers = <RecentPeer>[];
+
+  @override
+  Future<List<RecentPeer>> load() async => peers;
+
+  @override
+  Future<List<RecentPeer>> record(List<RecentPeer> current, RecentPeer peer) async {
+    peers = [peer, ...current];
+    return peers;
+  }
+}
+
 void main() {
-  late Directory dir;
   late FakeTransport transport;
   late AppModel model;
   FakeDecoder? decoder;
 
   setUp(() async {
-    dir = Directory.systemTemp.createTempSync('frek-decode');
     transport = FakeTransport();
     decoder = FakeDecoder();
     model = AppModel(
       transportFactory: (_) => transport,
-      settings: SettingsStore(file: File('${dir.path}/settings.json')),
-      peers: RecentPeersStore(file: File('${dir.path}/peers.json')),
+      settings: MemorySettings(),
+      peers: MemoryPeers(),
       decoderFactory: ({required codec, required width, required height}) async => decoder,
     );
     await model.initialize();
@@ -116,11 +136,6 @@ void main() {
 
   tearDown(() async {
     model.dispose();
-    try {
-      if (dir.existsSync()) dir.deleteSync(recursive: true);
-    } on FileSystemException {
-      // Late history write; harmless.
-    }
   });
 
   test('video.config builds a decoder and exposes its texture', () async {
