@@ -1,0 +1,39 @@
+# Caddy edge for the Frek Remote signaling service: TLS + WebSocket upgrade.
+#
+#   1. Point the DNS record at this host (the deployer owns DNS):
+#        signal.example.com.  A     <host ipv4>
+#        signal.example.com.  AAAA  <host ipv6>      # optional
+#   2. Open 80/tcp and 443/tcp in the firewall. Caddy needs 80 for the ACME
+#      HTTP challenge and serves the certificate on 443.
+#   3. Install this file as /etc/caddy/Caddyfile (or a file in
+#      /etc/caddy/sites-enabled/), then: sudo systemctl reload caddy
+#
+# Replace signal.example.com with your own name. The desktop app's built-in
+# default is signal.frek.org, so deploying under that name needs no app-side
+# configuration at all; any other name is entered in the app's Sunucu panel
+# (or REMOTI_SIGNALING_URL) as wss://<name>/ws.
+
+signal.example.com {
+	# Caddy obtains and renews the certificate itself (Let's Encrypt / ZeroSSL)
+	# and redirects http:// to https://. No `tls` line is needed; add one only
+	# for a custom ACME account or a DNS challenge:
+	#   tls you@example.com {
+	#       dns cloudflare {env.CF_API_TOKEN}
+	#   }
+
+	# WebSocket upgrades pass through reverse_proxy unchanged; -1 disables
+	# response buffering so relay frames are forwarded as soon as they arrive.
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+
+	log {
+		output file /var/log/caddy/signal-access.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+		# Relaying connection errors (upstream refused, upgrade rejected) is
+		# what tells you the container is down.
+		level ERROR
+	}
+}

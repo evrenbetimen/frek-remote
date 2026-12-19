@@ -27,6 +27,10 @@ struct Cli {
     public_stun: Vec<String>,
     #[arg(long, env = "REMOTI_JSON_LOGS")]
     json_logs: bool,
+    /// Probe a running instance and exit 0 (healthy) or 1: `GET /healthz`
+    /// must answer, and `GET /ws` must complete a WebSocket upgrade.
+    #[arg(long, env = "REMOTI_HEALTHCHECK", value_name = "URL")]
+    healthcheck: Option<String>,
 }
 
 fn init_tracing(json: bool) {
@@ -41,6 +45,12 @@ fn init_tracing(json: bool) {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    if let Some(url) = cli.healthcheck.as_deref() {
+        // Exit code decides the container healthcheck; no listener, no ports.
+        remoti_signaling::health::probe(url).await?;
+        println!("healthy: {url}");
+        return Ok(());
+    }
     init_tracing(cli.json_logs);
     let state = AppState::new(Config {
         relay_url: cli.relay_url.clone(),

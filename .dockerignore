@@ -1,0 +1,8 @@
+# Everything the signaling image does not need stays out of the build context.
+# services/signaling/Dockerfile copies only the manifests plus crates/ and
+# services/, so an allowlist is enough.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!services/
