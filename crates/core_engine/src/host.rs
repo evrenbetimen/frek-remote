@@ -400,14 +400,8 @@ async fn stream_loop(
     // the link exists because the streams belong to the transport, never to the
     // control channel that carries input.
     let files = link.take_files().map(|streams| {
-        let manager = FileManager::new(
-            streams,
-            SessionRole::Host,
-            ctx.ui.clone(),
-            link.sender.clone(),
-            ctx.file_dir.clone(),
-            link.kind,
-        );
+        let manager =
+            FileManager::new(streams, SessionRole::Host, ctx.ui.clone(), link.sender.clone(), ctx.file_dir.clone());
         manager.start(Some(ctx.file_commands.clone()));
         manager
     });

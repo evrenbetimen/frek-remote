@@ -237,6 +237,7 @@ def main():
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--work-dir", default="/tmp/soak-work")
     ap.add_argument("--die-every", type=float, default=0, help="kill a connecting viewer mid-handshake, every N seconds")
+    ap.add_argument("--big-file", type=int, default=0, help="send one file of N bytes mid-run and watch what it does to video")
     ap.add_argument("--force-relay", action="store_true", help="make the viewer take the TCP relay fallback")
     ap.add_argument("--motion", action="store_true", help="keep a window animating so video frames actually flow")
     ap.add_argument("--tone", action="store_true", help="play a quiet looping tone so audio capture has input")
@@ -250,6 +251,11 @@ def main():
     payload = os.path.join(args.work_dir, "payload.bin")
     with open(payload, "wb") as f:
         f.write(os.urandom(FILE_BYTES))
+    big = None
+    if args.big_file:
+        big = os.path.join(args.work_dir, "big.bin")
+        with open(big, "wb") as f:
+            f.write(os.urandom(args.big_file))
 
     extra = []
     if args.motion:
@@ -307,6 +313,7 @@ def main():
     writer = None
     next_clipboard = started + 3
     next_file = started + 8
+    next_big = started + 20
     next_display = started + 15
     next_cycle = started + 20
     next_die = started + 5
@@ -326,6 +333,11 @@ def main():
         if now >= next_file:
             viewer.send({"type": "viewer.sendFile", "path": payload})
             next_file = now + 45
+
+        if big and now >= next_big:
+            viewer.send({"type": "viewer.sendFile", "path": big})
+            next_big = float("inf")
+            print("big file offered", file=sys.stderr)
 
         if args.die_every and now >= next_die:
             # A client that dies mid-handshake: spawned, then killed before it

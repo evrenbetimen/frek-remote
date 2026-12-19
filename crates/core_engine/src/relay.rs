@@ -9,7 +9,7 @@ use std::time::Duration;
 use futures_util::{SinkExt as _, StreamExt as _};
 use remoti_proto::MAX_MESSAGE_BYTES;
 use remoti_proto::wire::Channel;
-use tokio::time::{interval, timeout};
+use tokio::time::{Instant, interval, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +19,11 @@ use crate::crypto::RECORD_OVERHEAD;
 use crate::transport::{FLUSH_TIMEOUT, LinkKind, RawLink, RawLinkPump, TransportStats, raw_link};
 
 const MAX_FRAME: usize = MAX_MESSAGE_BYTES + RECORD_OVERHEAD + 1;
+/// How much file data the tunnel will carry per second. A file is the only
+/// traffic here that would otherwise take every byte it can get, and video on
+/// this path is already tight: a cap leaves the picture its headroom instead of
+/// letting a copy halve it. Slow, complete and watchable beats fast and stalled.
+const FILE_BYTES_PER_SEC: usize = 512 * 1024;
 const STATS_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, thiserror::Error)]
@@ -78,6 +83,7 @@ where
         mut control_rx,
         mut video_rx,
         mut audio_rx,
+        mut file_rec_rx,
         inbound_tx,
         stats_tx,
         cancel,
@@ -95,6 +101,8 @@ where
         // sound arrive late. An empty audio queue clears its sender, and a
         // closed one just stops being a candidate instead of ending the pump.
         let mut audio_open = true;
+        let mut files_open = true;
+        let mut file_window = (Instant::now(), 0usize);
         loop {
             // `biased`: control first so input never waits, then audio, then
             // whatever video fits.
@@ -114,7 +122,26 @@ where
                     let Some(rec) = rec else { return };
                     if sink.send(frame(Channel::Video, rec)).await.is_err() { return }
                 }
+                // Files come last: a tunnel busy with frames must finish them
+                // first, and a file that has to wait is only slower. Closed
+                // means no transfer is running, not that the tunnel is done.
+                rec = file_rec_rx.recv(), if files_open && file_window.1 < FILE_BYTES_PER_SEC => match rec {
+                    Some(rec) => {
+                        if file_window.0.elapsed() >= Duration::from_secs(1) {
+                            file_window = (Instant::now(), 0);
+                        }
+                        file_window.1 += rec.len();
+                        if sink.send(frame(Channel::File, rec)).await.is_err() { return }
+                    }
+                    None => files_open = false,
+                },
                 _ = tick.tick() => {
+                    // The file window has to refill here, not when a record is
+                    // sent: a full window disables that branch, and a branch
+                    // that never runs can never reset itself.
+                    if file_window.0.elapsed() >= Duration::from_secs(1) {
+                        file_window = (Instant::now(), 0);
+                    }
                     let snapshot = TransportStats { video_backlog: video_rx.len(), ..TransportStats::default() };
                     if stats_tx.send(snapshot).is_err() { return }
                 }
@@ -138,6 +165,7 @@ where
                 1 => Channel::Control,
                 2 => Channel::Video,
                 3 => Channel::Audio,
+                4 => Channel::File,
                 other => {
                     warn!(tag = other, "unknown relay channel; closing");
                     return;
@@ -146,7 +174,10 @@ where
             let item = (channel, rec.to_vec());
             let sent = match channel {
                 Channel::Control => inbound_tx.send(item).await.is_ok(),
-                // Drop media rather than stall the shared TCP stream.
+                // Drop media rather than stall the shared TCP stream. File
+                // records are never dropped: a gap corrupts a transfer, so they
+                // wait like control does and the sender's window paces them.
+                Channel::File => inbound_tx.send(item).await.is_ok(),
                 Channel::Video | Channel::Audio => {
                     !matches!(inbound_tx.try_send(item), Err(tokio::sync::mpsc::error::TrySendError::Closed(_)))
                 }
@@ -180,6 +211,8 @@ where
 mod tests {
     use super::*;
     use tokio_tungstenite::tungstenite::Message;
+
+    use crate::transport::FILE_DATA;
     use tokio_tungstenite::tungstenite::protocol::Role;
 
     /// The tunnel as the pump sees it: our end driven directly, the peer end
@@ -215,6 +248,28 @@ mod tests {
         let bytes = next_frame(&mut peer).await;
         assert_eq!(bytes[0], Channel::Audio as u8, "audio must keep its channel tag");
         assert_eq!(&bytes[1..], &[9, 8, 7], "the record must cross unchanged");
+    }
+
+    /// A file is data the product must not lose: it rides the tunnel like any
+    /// other record, with its own framing inside.
+    #[tokio::test]
+    async fn file_records_cross_the_tunnel() {
+        let (link, mut peer) = pump_pair().await;
+        link.file_rec_tx.send(vec![FILE_DATA, 0, 0, 0, 0, 0, 0, 0, 1, 7]).await.expect("file queue");
+        let bytes = next_frame(&mut peer).await;
+        assert_eq!(bytes[0], Channel::File as u8);
+        assert_eq!(&bytes[1..], &[FILE_DATA, 0, 0, 0, 0, 0, 0, 0, 1, 7]);
+    }
+
+    /// No transfer running is not the same as the tunnel being done.
+    #[tokio::test]
+    async fn a_closed_file_channel_does_not_end_the_tunnel() {
+        let (link, mut peer) = pump_pair().await;
+        let RawLink { file_rec_tx, control_tx, .. } = link;
+        drop(file_rec_tx);
+        control_tx.send(vec![9]).await.expect("control queue");
+        let bytes = next_frame(&mut peer).await;
+        assert_eq!(bytes[0], Channel::Control as u8);
     }
 
     /// The audio sender closes when capture stops; that must not take the video

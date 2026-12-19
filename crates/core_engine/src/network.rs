@@ -810,7 +810,7 @@ async fn accept_viewer_streams(
 /// or is garbage, and is dropped.
 async fn run_stream_router(
     conn: Connection,
-    audio: mpsc::Sender<crate::transport::FileStream>,
+    audio: mpsc::Sender<(SendStream, RecvStream)>,
     files: mpsc::Sender<crate::transport::FileStream>,
 ) {
     loop {
@@ -824,9 +824,9 @@ async fn run_stream_router(
             if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut tag)).await, Ok(Ok(()))) {
                 return;
             }
-            let target = match tag[0] {
-                AUDIO_STREAM_TAG => audio,
-                FILE_STREAM_TAG => files,
+            let is_audio = match tag[0] {
+                AUDIO_STREAM_TAG => true,
+                FILE_STREAM_TAG => false,
                 other => {
                     debug!(tag = other, "unroutable stream; dropped");
                     return;
@@ -838,7 +838,11 @@ async fn run_stream_router(
             if !matches!(timeout(STREAM_OPEN_WAIT, recv.read_exact(&mut marker)).await, Ok(Ok(()))) {
                 return;
             }
-            let _ = target.send((send, recv)).await;
+            if is_audio {
+                let _ = audio.send((send, recv)).await;
+            } else {
+                let _ = files.send(crate::transport::quic_file_stream(send, recv)).await;
+            }
         });
     }
 }
@@ -864,7 +868,7 @@ async fn run_file_opener(conn: Connection, mut requests: mpsc::Receiver<crate::t
             }
         };
         // The requester may have given up (session ended, user cancelled).
-        let _ = reply.send(streams);
+        let _ = reply.send(streams.map(|(send, recv)| crate::transport::quic_file_stream(send, recv)));
     }
 }
 
@@ -874,7 +878,7 @@ async fn run_file_opener(conn: Connection, mut requests: mpsc::Receiver<crate::t
 async fn run_audio_io(
     link: AudioLink,
     conn: Connection,
-    mut accepted: mpsc::Receiver<crate::transport::FileStream>,
+    mut accepted: mpsc::Receiver<(SendStream, RecvStream)>,
     mut audio_rx: mpsc::Receiver<Vec<u8>>,
     inbound_tx: mpsc::Sender<(Channel, Vec<u8>)>,
 ) {
@@ -957,6 +961,8 @@ async fn run_pump(
         mut control_rx,
         mut video_rx,
         audio_rx,
+        // QUIC carries files on their own streams, so this queue stays empty.
+        file_rec_rx: _,
         file_open_rx,
         file_in_tx,
         inbound_tx,
@@ -968,7 +974,7 @@ async fn run_pump(
     // One accept loop owns every stream the peer opens after the session is up,
     // so a file stream can never be answered by whoever happens to be waiting
     // for audio.
-    let (audio_accept_tx, audio_accept_rx) = mpsc::channel::<crate::transport::FileStream>(1);
+    let (audio_accept_tx, audio_accept_rx) = mpsc::channel::<(SendStream, RecvStream)>(1);
     tokio::spawn(run_stream_router(conn.clone(), audio_accept_tx, file_in_tx));
     tokio::spawn(run_audio_io(audio, conn.clone(), audio_accept_rx, audio_rx, inbound_tx.clone()));
     let file_opener = run_file_opener(conn.clone(), file_open_rx);

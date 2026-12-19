@@ -10,7 +10,9 @@ use remoti_core::agent::{self, AgentConfig};
 use remoti_core::capture::CaptureBackend;
 use remoti_core::congestion::RateConfig;
 use remoti_core::encoder::CodecPreference;
-use remoti_core::ipc::{SessionRole, SessionState, UiCommand, UiEvent, UiOutputs, ui_channel};
+use remoti_core::ipc::{
+    FileDirection, FileState, SessionRole, SessionState, UiCommand, UiEvent, UiOutputs, ui_channel,
+};
 use remoti_core::transport::LinkKind;
 use remoti_proto::peer::VideoCodec;
 use remoti_signaling::state::{AppState, Config};
@@ -77,6 +79,10 @@ struct Agent {
 }
 
 fn spawn_agent(server: &Server, force_relay: bool) -> Agent {
+    spawn_agent_in(server, force_relay, None)
+}
+
+fn spawn_agent_in(server: &Server, force_relay: bool, file_dir: Option<std::path::PathBuf>) -> Agent {
     let cfg = AgentConfig {
         signaling_url: server.ws_url.clone(),
         stun: vec![server.stun.to_string()],
@@ -90,7 +96,7 @@ fn spawn_agent(server: &Server, force_relay: bool) -> Agent {
         // Audio is off by default and this machine may have no output device;
         // the video assertions are what this test is about.
         audio: false,
-        file_dir: None,
+        file_dir,
     };
     let (sink, out) = ui_channel();
     let (tx, rx) = mpsc::channel(64);
@@ -214,6 +220,64 @@ async fn av1_when_viewer_only_decodes_av1() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn video_over_forced_relay() {
     run_session(true, LinkKind::Relay, VideoCodec::H264).await;
+}
+
+/// The relay used to move records only, so a file offer there failed at once
+/// with "needs a direct connection". A fallback session that cannot carry a
+/// file is not the same product as one that can.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn file_over_forced_relay() {
+    let server = start_server().await;
+    let dir = std::env::temp_dir().join(format!("remoti-e2e-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("receiver dir");
+    let (mut host, id, password) = start_host(&server).await;
+    let mut viewer = spawn_agent_in(&server, true, Some(dir.clone()));
+    viewer.wait_event(|ev| matches!(ev, UiEvent::Signaling { connected: true, .. }).then_some(())).await;
+    viewer
+        .commands
+        .send(UiCommand::ViewerConnect { device_id: id, password, codecs: vec![VideoCodec::H264] })
+        .await
+        .expect("viewer command");
+    // A few frames first, so the file is competing with live video. This also
+    // waits for the session itself, so no event is consumed twice.
+    viewer.wait_stream(2, STEP).await;
+
+    let source = dir.join("payload.bin");
+    let bytes: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&source, &bytes).expect("source file");
+    host.commands.send(UiCommand::HostSendFile { path: source.to_string_lossy().into_owned() }).await.expect("send");
+
+    let received = viewer
+        .wait_event(|ev| match ev {
+            UiEvent::File { direction: FileDirection::Receive, state: FileState::Done, path, .. } => {
+                Some(path.clone().unwrap_or_default())
+            }
+            UiEvent::File { state: FileState::Failed | FileState::Rejected, reason, .. } => {
+                panic!("file refused: {reason:?}")
+            }
+            _ => None,
+        })
+        .await;
+    let stored = std::fs::read(&received).expect("received file");
+    assert_eq!(stored, bytes, "the file must arrive byte for byte over the relay");
+
+    // The sender must learn the verdict too: a file that lands while the sender
+    // sits out a timeout is not a delivered file.
+    host.wait_event(|ev| match ev {
+        UiEvent::File { direction: FileDirection::Send, state: FileState::Done, .. } => Some(()),
+        UiEvent::File { state: FileState::Failed | FileState::Rejected, reason, .. } => {
+            panic!("sender saw a failure after the file landed: {reason:?}")
+        }
+        _ => None,
+    })
+    .await;
+
+    viewer.commands.send(UiCommand::ViewerDisconnect).await.expect("viewer command");
+    viewer.cancel.cancel();
+    host.cancel.cancel();
+    server.cancel.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
