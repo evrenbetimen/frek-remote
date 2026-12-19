@@ -171,7 +171,8 @@ FREK_E2E=1 flutter test test/real_session_test.dart
 
 `--signaling <url>`, `--agent <path>`, `--capture auto|synthetic`,
 `--auto-host`, `--auto-connect <id> --password <pw>`, `--send-file <path>`,
-`--audio`, `--select-display <id>`, `--exit-after <seconds>`.
+`--audio`, `--select-display <id>`, `--exit-after <seconds>`,
+`--frame-trace`.
 They call the same model methods the buttons call, so a scripted run is a real
 session; `[selfcheck]` lines on stdout record every state transition.
 
@@ -188,6 +189,52 @@ access units in flight and turns decode errors into a throttled
 
 The only remaining gap in the session path is **input forwarding**
 (`viewer.input`); the shell never sends input commands today.
+
+### Frame-path trace
+
+`--frame-trace` writes one JSON line per second to stderr about what the shell
+did with each frame the agent handed over. It is off by default and changes
+nothing about decoding or presenting: while it is off every hook it uses is one
+boolean test.
+
+The line has the same shape `remoti-agent --log-format json` writes
+(`timestamp`, `level`, `target`, `message`, then flat numeric fields), so a
+shell line and an agent line can be lined up by timestamp:
+
+```json
+{"timestamp":"2026-12-19T17:07:20.881Z","level":"INFO","target":"frek_app::frame_path",
+ "message":"shell frame path","recv":46,"submit":46,"decoded":46,"presented":46,
+ "coalesced":0,"dropped":0,"drop_before_keyframe":0,"drop_in_flight":0,
+ "drop_pending_queue":0,"keyframe_requests":0,"delay_ms_p50":5.47,
+ "delay_ms_p95":9.31,"delay_ms_max":10.01,"queue_ms_p50":0.0,"decode_ms_p50":1.04,
+ "hold_ms_p50":5.43,"interval_ms_p50":16.69,"interval_ms_max":33.4,
+ "in_flight":0,"pending":0}
+```
+
+| field | what it is |
+| --- | --- |
+| `recv` | access units that arrived from the agent (the shell's receive edge) |
+| `submit` | access units handed to VideoToolbox |
+| `decoded` | pictures VideoToolbox finished |
+| `presented` | pictures the engine pulled for a composited frame |
+| `coalesced` | pictures a newer one replaced before the engine ever took them |
+| `dropped` / `drop_*` | frames the shell refused, split by reason |
+| `queue_ms_p50` | receive → submit (waiting for the two-frame window) |
+| `decode_ms_p50` | submit → picture |
+| `hold_ms_p50` | submit → compositor pull |
+| `delay_ms_*` | receive → compositor pull: the sum of the two above |
+| `interval_ms_*` | compositor pull → next compositor pull |
+| `in_flight` / `pending` | decoder window and pre-creation queue depth |
+
+`presented` and the present timestamps come from
+`FlutterTexture.copyPixelBuffer`, which is the only edge where the shell sees
+its own picture leave for the screen. A frame that decodes while the window is
+occluded is never pulled, so it shows up as `coalesced` rather than `presented`.
+
+What it cannot see: anything before the access unit reaches the shell (grab,
+encode, transport, the agent's own receive queue) and anything after the
+compositor pull (the display itself). It is not a glass-to-glass measurement —
+that needs a camera in front of the screen.
 
 ### Fault-injection switch
 

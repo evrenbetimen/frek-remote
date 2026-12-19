@@ -14,6 +14,38 @@ class DecodeProgress {
   final int height;
 }
 
+/// One picture the engine pulled for a composited frame, as the plugin timed
+/// it. Durations are the plugin's own monotonic microseconds.
+class PresentFrame {
+  const PresentFrame({
+    required this.ptsUs,
+    required this.decodeUs,
+    required this.holdUs,
+    required this.gapUs,
+  });
+
+  final int ptsUs;
+  final int decodeUs;
+  final int holdUs;
+  final int gapUs;
+}
+
+/// One second of the plugin's present-stage counters. Only produced while
+/// tracing is on.
+class PresentSnapshot {
+  const PresentSnapshot({
+    required this.decoded,
+    required this.presented,
+    required this.coalesced,
+    required this.samples,
+  });
+
+  final int decoded;
+  final int presented;
+  final int coalesced;
+  final List<PresentFrame> samples;
+}
+
 /// A VideoToolbox-backed decoder presented as a Flutter texture.
 class FrekVideoSurface {
   FrekVideoSurface._(this.textureId);
@@ -24,6 +56,7 @@ class FrekVideoSurface {
   final int textureId;
   final StreamController<DecodeProgress> _progress = StreamController<DecodeProgress>.broadcast();
   final StreamController<String> _errors = StreamController<String>.broadcast();
+  final StreamController<PresentSnapshot> _trace = StreamController<PresentSnapshot>.broadcast();
   bool _disposed = false;
 
   /// Cumulative decoded frame count, plus the decoded dimensions.
@@ -31,6 +64,22 @@ class FrekVideoSurface {
 
   /// Decode failures; the shell turns each into a keyframe request.
   Stream<String> get errors => _errors.stream;
+
+  /// One window per second of the present stage, while [setTraceEnabled] is on.
+  Stream<PresentSnapshot> get trace => _trace.stream;
+
+  /// Turns the plugin's per-frame tracing on or off. Off by default; while off
+  /// the plugin does nothing extra per frame.
+  Future<void> setTraceEnabled(bool enabled) async {
+    if (_disposed) return;
+    try {
+      await _channel.invokeMethod<void>('setTrace', {'enabled': enabled});
+    } on MissingPluginException {
+      // Nothing to trace off-device.
+    } on PlatformException {
+      // Tracing is diagnostic; never let it take a session down.
+    }
+  }
 
   /// Creates the surface and its texture. Returns `null` when the platform
   /// plugin is unavailable (for example in a widget test).
@@ -74,6 +123,26 @@ class FrekVideoSurface {
       case 'decodeError':
         final args = call.arguments as Map<Object?, Object?>? ?? const {};
         _errors.add((args['message'] as String?) ?? 'decode error');
+      case 'trace':
+        final args = call.arguments as Map<Object?, Object?>? ?? const {};
+        final rows = args['samples'] as List<Object?>? ?? const <Object?>[];
+        _trace.add(
+          PresentSnapshot(
+            decoded: (args['decoded'] as int?) ?? 0,
+            presented: (args['presented'] as int?) ?? 0,
+            coalesced: (args['coalesced'] as int?) ?? 0,
+            samples: [
+              for (final row in rows)
+                if (row is List && row.length == 4)
+                  PresentFrame(
+                    ptsUs: (row[0] as int?) ?? 0,
+                    decodeUs: (row[1] as int?) ?? 0,
+                    holdUs: (row[2] as int?) ?? 0,
+                    gapUs: (row[3] as int?) ?? 0,
+                  ),
+            ],
+          ),
+        );
     }
     return null;
   }
@@ -108,5 +177,6 @@ class FrekVideoSurface {
     }
     await _progress.close();
     await _errors.close();
+    await _trace.close();
   }
 }

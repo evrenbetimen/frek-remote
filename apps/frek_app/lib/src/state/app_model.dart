@@ -10,6 +10,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 
+import '../agent/frame_trace.dart';
 import '../agent/frames.dart';
 import '../agent/input.dart';
 import '../agent/protocol.dart';
@@ -253,13 +254,17 @@ class AppModel extends ChangeNotifier {
     List<String> extraAgentArgs = const <String>[],
     VideoDecoderFactory? decoderFactory,
     DateTime Function()? clock,
+    FramePathTrace? frameTrace,
   }) : _transportFactory = transportFactory,
        _signalingUrlOverride = signalingUrlOverride,
        _extraAgentArgs = extraAgentArgs,
        _decoderFactory = decoderFactory,
        _settings = settings,
        _peers = peers,
-       _clock = clock ?? DateTime.now;
+       _clock = clock ?? DateTime.now,
+       _frameTrace = frameTrace {
+    _frameTrace?.watchDepth(() => (inFlight: _inFlight, pending: _pendingFrames.length));
+  }
 
   final AgentTransportFactory _transportFactory;
   final SignalingSettings _settings;
@@ -268,6 +273,10 @@ class AppModel extends ChangeNotifier {
   final String? _signalingUrlOverride;
   final List<String> _extraAgentArgs;
   final VideoDecoderFactory? _decoderFactory;
+
+  /// Opt-in, null unless the shell was started with `--frame-trace`; only
+  /// reads the frame path.
+  final FramePathTrace? _frameTrace;
 
   AgentTransport? _transport;
   final List<StreamSubscription<Object?>> _subscriptions = <StreamSubscription<Object?>>[];
@@ -1332,10 +1341,12 @@ class AppModel extends ChangeNotifier {
   void _onVideo(VideoFrame frame) {
     // Counters come from the wire; decoded pictures come from the decoder, so a
     // missing decoder never inflates the stream numbers.
+    _frameTrace?.onReceive(frame);
     if (!_sawKeyframe) {
       if (!frame.keyframe) {
         _framesDropped++;
         _unreportedDrops++;
+        _frameTrace?.onDrop(FrameDrop.beforeKeyframe);
         return;
       }
       _sawKeyframe = true;
@@ -1419,6 +1430,15 @@ class AppModel extends ChangeNotifier {
           _requestKeyframeThrottled();
         }),
       );
+      // The present stage lives inside the platform decoder; ask it only when
+      // something is going to read the samples.
+      if (decoder is PresentTracer) {
+        final tracer = decoder as PresentTracer;
+        if (_frameTrace case final trace?) {
+          _subscriptions.add(tracer.presentWindows.listen(trace.onPresentWindow));
+        }
+        unawaited(tracer.setTraceEnabled(_frameTrace != null));
+      }
       _note(
         _videoTextureId != null
             ? 'Video çözücü hazır (VideoToolbox) · doku $_videoTextureId'
@@ -1493,12 +1513,14 @@ class AppModel extends ChangeNotifier {
       } else if (_pendingFrames.isEmpty) {
         _framesDropped++;
         _unreportedDrops++;
+        _frameTrace?.onDrop(FrameDrop.beforeKeyframe);
         return;
       }
       if (_pendingFrames.length >= 16) {
         _pendingFrames.removeAt(1);
         _framesDropped++;
         _unreportedDrops++;
+        _frameTrace?.onDrop(FrameDrop.pendingQueue);
       }
       _pendingFrames.add(frame);
       return;
@@ -1507,9 +1529,11 @@ class AppModel extends ChangeNotifier {
     if (_inFlight >= 2) {
       _framesDropped++;
       _unreportedDrops++;
+      _frameTrace?.onDrop(FrameDrop.inFlightWindow);
       return;
     }
     _inFlight++;
+    _frameTrace?.onSubmit(frame);
     unawaited(
       decoder
           .push(frame)
@@ -1529,6 +1553,7 @@ class AppModel extends ChangeNotifier {
     if (last != null && now.difference(last) < const Duration(milliseconds: 250)) return;
     _lastKeyframeRequest = now;
     _keyframeRequests++;
+    _frameTrace?.onKeyframeRequest();
     _send(UiCommand.viewerRequestKeyframe());
   }
 

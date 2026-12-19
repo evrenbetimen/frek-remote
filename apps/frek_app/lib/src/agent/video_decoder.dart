@@ -17,6 +17,64 @@ class DecoderFrameReport {
   final int height;
 }
 
+/// One picture the engine pulled out of the texture for compositing.
+///
+/// Every duration is measured in the platform decoder's own monotonic clock,
+/// so they never need to be compared with a Dart timestamp: `decodeUs` is the
+/// submit-to-picture time and `holdUs` is the submit-to-compositor time (the
+/// decode plus however long the pulled picture sat waiting for a display
+/// link). `gapUs` is the distance to the previously pulled picture, and is 0
+/// for the first one in a window.
+class PresentSample {
+  const PresentSample({
+    required this.ptsUs,
+    required this.decodeUs,
+    required this.holdUs,
+    required this.gapUs,
+  });
+
+  final int ptsUs;
+  final int decodeUs;
+  final int holdUs;
+  final int gapUs;
+}
+
+/// One second of the decoder's present stage.
+class PresentWindow {
+  const PresentWindow({
+    required this.decoded,
+    required this.presented,
+    required this.coalesced,
+    required this.samples,
+  });
+
+  /// Pictures VideoToolbox finished.
+  final int decoded;
+
+  /// Pictures the engine took for a composited frame. Should equal
+  /// [samples.length].
+  final int presented;
+
+  /// Pictures a newer one replaced before the engine ever took them.
+  final int coalesced;
+
+  final List<PresentSample> samples;
+}
+
+/// The half of the frame path only a platform decoder can see.
+///
+/// It is a separate interface from [VideoDecoder] because a decoder that only
+/// counts frames has no present stage to measure, and nothing above this seam
+/// may depend on tracing being available.
+abstract interface class PresentTracer {
+  /// Decoder-side samples, one window per second, only while tracing is on.
+  Stream<PresentWindow> get presentWindows;
+
+  /// Turns the decoder's own counters on or off. Off by default; while off the
+  /// decoder does no per-frame work for tracing.
+  Future<void> setTraceEnabled(bool enabled);
+}
+
 abstract interface class VideoDecoder {
   /// Flutter texture id to hand to a `Texture` widget, or `null` when the
   /// decoder cannot present frames on this platform.

@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import '../agent/frame_trace.dart';
 import '../agent/protocol.dart';
 import '../agent/transport.dart';
 import '../agent/video_decoder.dart';
@@ -43,10 +44,14 @@ class _FrekAppState extends State<FrekApp> {
   final MenuBarBridge _menuBar = MenuBarBridge();
   bool _scriptStarted = false;
   Timer? _exitTimer;
+  FramePathTrace? _frameTrace;
 
   @override
   void initState() {
     super.initState();
+    if (widget.options.frameTrace) {
+      _frameTrace = FramePathTrace()..start();
+    }
     _model = AppModel(
       transportFactory: widget.transportFactory,
       settings: widget.settings,
@@ -54,6 +59,7 @@ class _FrekAppState extends State<FrekApp> {
       signalingUrlOverride: widget.options.signalingUrl,
       extraAgentArgs: widget.options.agentArgs,
       decoderFactory: widget.decoderFactory,
+      frameTrace: _frameTrace,
     );
     _model.addListener(_onModelChanged);
     _menuBar.bind(_model);
@@ -61,6 +67,8 @@ class _FrekAppState extends State<FrekApp> {
     if (widget.options.exitAfter case final exitAfter?) {
       _exitTimer = Timer(exitAfter, () async {
         debugPrint('[selfcheck] exit-after elapsed; shutting down');
+        // Keep the last partial second of the trace instead of dropping it.
+        _frameTrace?.emit();
         await _model.shutdown();
         exit(0);
       });
@@ -188,6 +196,7 @@ class _FrekAppState extends State<FrekApp> {
   @override
   void dispose() {
     _exitTimer?.cancel();
+    _frameTrace?.stop();
     _menuBar.dispose();
     _model.removeListener(_onModelChanged);
     unawaited(_model.shutdown());

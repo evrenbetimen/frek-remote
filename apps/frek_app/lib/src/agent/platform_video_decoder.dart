@@ -8,7 +8,7 @@ import 'package:frek_video/frek_video.dart';
 import 'frames.dart';
 import 'video_decoder.dart';
 
-class PlatformVideoDecoder implements VideoDecoder {
+class PlatformVideoDecoder implements VideoDecoder, PresentTracer {
   PlatformVideoDecoder._(this._surface);
 
   final FrekVideoSurface _surface;
@@ -39,6 +39,27 @@ class PlatformVideoDecoder implements VideoDecoder {
 
   @override
   Stream<String> get errors => _surface.errors;
+
+  @override
+  Stream<PresentWindow> get presentWindows => _surface.trace.map(
+    (window) => PresentWindow(
+      decoded: window.decoded,
+      presented: window.presented,
+      coalesced: window.coalesced,
+      samples: [
+        for (final sample in window.samples)
+          PresentSample(
+            ptsUs: sample.ptsUs,
+            decodeUs: sample.decodeUs,
+            holdUs: sample.holdUs,
+            gapUs: sample.gapUs,
+          ),
+      ],
+    ),
+  );
+
+  @override
+  Future<void> setTraceEnabled(bool enabled) => _surface.setTraceEnabled(enabled);
 
   @override
   Future<void> push(VideoFrame frame) =>
