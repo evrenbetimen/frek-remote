@@ -140,8 +140,12 @@ fn pipeline(
     let mut scaled = Frame::new();
     let mut tracker = DeltaTracker::new();
     let started = Instant::now();
-    let mut last_sent: Option<Instant> = None;
     let mut have_frame = false;
+    // Deadline pacing: each frame owns a slot in time and the work happens
+    // inside it. Sleeping the whole interval *after* encoding makes the period
+    // interval + work, which is how a 30 fps target produced 23.
+    let mut next_due = Instant::now();
+    let mut window = (Instant::now(), 0u32, 0u32, 0u64, 0u64);
     let (w, h) = capturer.size();
     info!(width = w, height = h, "capture started");
 
@@ -149,13 +153,19 @@ fn pipeline(
         let fps = params.fps.load(Ordering::Relaxed).max(1);
         let interval = Duration::from_secs(1) / u32::from(fps);
 
-        // Frame-rate cap: never encode faster than the controller allows.
-        if let Some(t) = last_sent {
-            let next = t + interval;
-            let now = Instant::now();
-            if next > now {
-                std::thread::sleep(next - now);
-            }
+        // Frame-rate cap: never encode faster than the controller allows, but
+        // charge the work against the interval instead of adding to it.
+        let now = Instant::now();
+        if next_due > now {
+            std::thread::sleep(next_due - now);
+            window.3 += 1;
+        }
+        next_due += interval;
+        let after_wait = Instant::now();
+        if next_due < after_wait {
+            // Fell behind (slow encode, stalled grab): take the next slot from
+            // now rather than bursting to catch up.
+            next_due = after_wait;
         }
 
         let status = match capturer.capture(interval.min(Duration::from_millis(100)), &mut frame) {
@@ -206,6 +216,7 @@ fn pipeline(
         let force = params.force_keyframe.swap(false, Ordering::Relaxed);
         encoder.set_rate(params.bitrate_bps.load(Ordering::Relaxed), fps);
         let pts = started.elapsed();
+        let encode_started = Instant::now();
         let encoded = match encoder.encode(view, pts, force) {
             Ok(Some(e)) => e,
             Ok(None) => {
@@ -225,7 +236,21 @@ fn pipeline(
             }
             Err(e) => return Err(e.to_string()),
         };
-        last_sent = Some(Instant::now());
+        window.1 += 1;
+        window.2 += encode_started.elapsed().as_millis() as u32;
+        window.4 += encoded.data.len() as u64;
+        if window.0.elapsed() >= Duration::from_secs(1) {
+            let secs = window.0.elapsed().as_secs_f64();
+            info!(
+                frames = window.1,
+                fps = (f64::from(window.1) / secs).round() as u32,
+                encode_ms = window.2 as f64 / f64::from(window.1.max(1)),
+                paced = window.3,
+                kbps = (window.4 as f64 * 8.0) / secs / 1000.0,
+                "capture producing"
+            );
+            window = (Instant::now(), 0, 0, 0, 0);
+        }
         let msg = StreamOutput::Frame {
             pts_us: pts.as_micros().min(u128::from(u64::MAX)) as u64,
             keyframe: encoded.keyframe,

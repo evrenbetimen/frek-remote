@@ -240,6 +240,8 @@ def main():
     ap.add_argument("--choke", default="", help="START:END seconds during which the viewer reports a sick link")
     ap.add_argument("--big-file", type=int, default=0, help="send one file of N bytes mid-run and watch what it does to video")
     ap.add_argument("--force-relay", action="store_true", help="make the viewer take the TCP relay fallback")
+    ap.add_argument("--capture", default="", help="host capture backend: auto or synthetic")
+    ap.add_argument("--motion-after", type=float, default=0, help="start the motion window this many seconds in")
     ap.add_argument("--motion", action="store_true", help="keep a window animating so video frames actually flow")
     ap.add_argument("--tone", action="store_true", help="play a quiet looping tone so audio capture has input")
     args = ap.parse_args()
@@ -259,7 +261,13 @@ def main():
             f.write(os.urandom(args.big_file))
 
     extra = []
-    if args.motion:
+    pending_motion = None
+    if args.motion and args.motion_after > 0:
+        motion_path = os.path.join(args.work_dir, "motion.py")
+        with open(motion_path, "w") as f:
+            f.write(MOTION)
+        pending_motion = [sys.executable, motion_path]
+    elif args.motion:
         motion_path = os.path.join(args.work_dir, "motion.py")
         with open(motion_path, "w") as f:
             f.write(MOTION)
@@ -276,9 +284,13 @@ def main():
 
     signaling = start_signaling(args.port)
     url = f"ws://127.0.0.1:{args.port}/ws"
+    host_args = ["--signaling", url, "--ephemeral-identity", "--recv-dir", os.path.join(args.work_dir, "recv")]
+    if args.capture:
+        host_args += ["--capture", args.capture]
+
     def start_host():
         h = Agent(
-            ["--signaling", url, "--ephemeral-identity", "--recv-dir", os.path.join(args.work_dir, "recv")],
+            host_args,
             os.path.join(args.work_dir, "host.log"),
         )
         h.send({"type": "host.start", "allowControl": True})
@@ -424,6 +436,9 @@ def main():
             "clipboard_events": host.counter("clipboard") + viewer.counter("clipboard"),
             "transport": (viewer.last("session") or {}).get("transport") or "none",
             "rtt_ms": stats.get("rttMs", 0),
+            "host_target_kbps": ((host.last("stats") or {}).get("bitrateBps") or 0) // 1000,
+            "host_target_fps": (host.last("stats") or {}).get("fps") or 0,
+            "host_scale": (host.last("stats") or {}).get("scalePercent") or 0,
             "audio": "on/" + ("flowing" if heard.get("capturing") else (heard.get("reason") or "silent"))
             if heard.get("enabled")
             else "off/" + (heard.get("reason") or "silent"),
