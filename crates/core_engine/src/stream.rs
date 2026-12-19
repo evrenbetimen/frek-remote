@@ -56,8 +56,18 @@ impl StreamParams {
 
 #[derive(Debug)]
 pub enum StreamOutput {
-    Config { codec: VideoCodec, width: u32, height: u32 },
-    Frame { pts_us: u64, keyframe: bool, data: Vec<u8> },
+    Config {
+        codec: VideoCodec,
+        width: u32,
+        height: u32,
+    },
+    Frame {
+        pts_us: u64,
+        keyframe: bool,
+        data: Vec<u8>,
+        /// When the encoder finished, for the host's queue-wait measurement.
+        ready_at: Instant,
+    },
     Fatal(String),
 }
 
@@ -255,6 +265,7 @@ fn pipeline(
             pts_us: pts.as_micros().min(u128::from(u64::MAX)) as u64,
             keyframe: encoded.keyframe,
             data: encoded.data,
+            ready_at: Instant::now(),
         };
         match out.try_send(msg) {
             Ok(()) => {}

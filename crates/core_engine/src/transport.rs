@@ -103,6 +103,15 @@ pub struct RawLinkPump {
     pub done: CancellationToken,
 }
 
+/// Microseconds since the Unix epoch: the one clock two machines can compare,
+/// which is what a receiver needs to measure one-way delay.
+pub fn epoch_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or(0)
+}
+
 /// One half of a file transfer, abstracted over the transport that carries it.
 ///
 /// QUIC gives a file its own stream, so the halves are the stream's ends. The

@@ -346,6 +346,70 @@ async fn attempt(
     Ok(end)
 }
 
+/// Rolling one-second view of what the receiver saw: how long each frame took
+/// to cross, and how evenly they arrived.
+#[derive(Default)]
+struct LatencyWindow {
+    one_way: Vec<f32>,
+    gaps: Vec<f32>,
+    frames: u32,
+    started: Option<Instant>,
+}
+
+struct ArrivalLine {
+    fps: u32,
+    p50: f32,
+    p95: f32,
+    gap_p95: f32,
+}
+
+impl LatencyWindow {
+    fn note(&mut self, sent_us: u64, previous: Option<Instant>) {
+        let now = Instant::now();
+        self.started.get_or_insert(now);
+        self.frames += 1;
+        if let Some(prev) = previous {
+            self.gaps.push(now.duration_since(prev).as_secs_f32() * 1000.0);
+        }
+        if sent_us > 0 {
+            // Both clocks are wall clocks: the sender stamps on the way out, the
+            // receiver reads on the way in, so this is transport plus any queue
+            // between them. A negative value means a clock step, not a packet
+            // from the future.
+            let now_us = crate::transport::epoch_micros();
+            if now_us >= sent_us {
+                let ms = (now_us - sent_us) as f32 / 1000.0;
+                if ms < 60_000.0 {
+                    self.one_way.push(ms);
+                }
+            }
+        }
+    }
+
+    fn take(&mut self) -> Option<ArrivalLine> {
+        let started = self.started.take()?;
+        let secs = started.elapsed().as_secs_f32().max(0.001);
+        let fps = (self.frames as f32 / secs).round() as u32;
+        let percentile = |v: &mut Vec<f32>, q: f32| -> f32 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            v[((v.len() as f32 - 1.0) * q) as usize]
+        };
+        let line = ArrivalLine {
+            fps,
+            p50: percentile(&mut self.one_way, 0.5),
+            p95: percentile(&mut self.one_way, 0.95),
+            gap_p95: percentile(&mut self.gaps, 0.95),
+        };
+        self.one_way.clear();
+        self.gaps.clear();
+        self.frames = 0;
+        Some(line)
+    }
+}
+
 async fn stream_loop(
     ctx: &ViewerContext,
     route: &mut crate::router::Route,
@@ -355,10 +419,15 @@ async fn stream_loop(
     let started = Instant::now();
     let mut codec = VideoCodec::H264;
     let mut highest_seq: Option<u64> = None;
+    // Latency budget, receiver half: how long a frame took to arrive after it
+    // left the host, and how evenly arrivals are spaced.
+    let mut arrival = LatencyWindow::default();
     let mut ui_drops = 0u32;
     let mut report = (0u32, 0u16);
     let mut last_keyframe_request: Option<Instant> = None;
     let mut last_rx = Instant::now();
+    let mut frame_seen: Option<Instant> = None;
+    let mut last_report = Instant::now();
     let mut rtt = Duration::ZERO;
     let mut ping = interval(Duration::from_secs(1));
     let mut reports = interval(Duration::from_millis(500));
@@ -452,6 +521,7 @@ async fn stream_loop(
                         }
                     }
                     WireMessage::VideoFrame(f) => {
+                        arrival.note(f.sent_us, frame_seen.replace(Instant::now()));
                         // Frames on independent streams can arrive out of order.
                         // H.264 P-frames depend on their predecessor, so a late or
                         // missing frame means: drop/deliver, then resync on a keyframe.
@@ -561,6 +631,18 @@ async fn stream_loop(
             _ = ping.tick() => {
                 if last_rx.elapsed() > PEER_SILENCE {
                     break StreamEnd::PathLost("peer silent".into());
+                }
+                if last_report.elapsed() >= Duration::from_secs(1) {
+                    if let Some(line) = arrival.take() {
+                        info!(
+                            fps = line.fps,
+                            one_way_ms_p50 = line.p50,
+                            one_way_ms_p95 = line.p95,
+                            gap_ms_p95 = line.gap_p95,
+                            "video arrival"
+                        );
+                    }
+                    last_report = Instant::now();
                 }
                 nonce += 1;
                 let sent_us = started.elapsed().as_micros() as u64;

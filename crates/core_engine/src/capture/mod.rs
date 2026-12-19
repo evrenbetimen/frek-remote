@@ -81,7 +81,10 @@ pub fn open_display(
     display: Option<u32>,
 ) -> Result<Box<dyn ScreenCapturer>, CaptureError> {
     match backend {
-        CaptureBackend::Synthetic => Ok(Box::new(SyntheticCapturer::new(1280, 720))),
+        CaptureBackend::Synthetic => {
+            tracing::info!(backend = "synthetic", "capture backend in use");
+            Ok(Box::new(SyntheticCapturer::new(1280, 720)))
+        }
         CaptureBackend::Auto => open_native(audio, resolve_display(display)),
     }
 }
@@ -101,9 +104,16 @@ fn open_native(audio: bool, display: Option<u32>) -> Result<Box<dyn ScreenCaptur
         ));
     }
     match sck::SckCapturer::new_with_display(audio, display) {
-        Ok(c) => Ok(Box::new(c)),
+        Ok(c) => {
+            tracing::info!(backend = "screencapturekit", "capture backend in use");
+            Ok(Box::new(c))
+        }
         Err(e) => {
-            tracing::warn!(error = %e, "ScreenCaptureKit unavailable; using CoreGraphics capture");
+            tracing::warn!(
+                error = %e,
+                backend = "coregraphics",
+                "ScreenCaptureKit unavailable; using CoreGraphics capture"
+            );
             Ok(Box::new(macos::CgCapturer::new()?))
         }
     }

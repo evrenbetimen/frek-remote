@@ -411,6 +411,9 @@ async fn stream_loop(
 
     let mut tick = interval(CONTROL_TICK);
     let mut seq = 0u64;
+    let mut video_wait_ms = 0.0f64;
+    let mut video_frames = 0u32;
+    let mut tick_at = Instant::now();
     let mut last_report = (0u32, 0u16);
     let mut link_drops = 0u32;
     let mut last_rx = Instant::now();
@@ -472,9 +475,20 @@ async fn stream_loop(
                 }
             }
             out = frames_rx.recv() => match out {
-                Some(StreamOutput::Frame { pts_us, keyframe, data }) => {
+                Some(StreamOutput::Frame { pts_us, keyframe, data, ready_at }) => {
                     sent_bytes += data.len() as u64;
-                    let frame = VideoFrame { seq, pts_us, keyframe, data: Bytes(data) };
+                    // How long the encoded frame waited for this loop: the
+                    // encode queue is one of the stages a latency budget has to
+                    // name separately from capture and transport.
+                    video_wait_ms += ready_at.elapsed().as_secs_f64() * 1000.0;
+                    video_frames += 1;
+                    let frame = VideoFrame {
+                        seq,
+                        pts_us,
+                        sent_us: crate::transport::epoch_micros(),
+                        keyframe,
+                        data: Bytes(data),
+                    };
                     seq += 1;
                     if link.sender.try_send_video(frame)? == VideoSend::Dropped {
                         link_drops += 1;
@@ -549,6 +563,18 @@ async fn stream_loop(
                 if last_rx.elapsed() > PEER_SILENCE {
                     break Err(SessionError::Link(LinkError::Closed));
                 }
+                if video_frames > 0 && tick_at.elapsed() >= Duration::from_secs(1) {
+                    let secs = tick_at.elapsed().as_secs_f64();
+                    info!(
+                        fps = (f64::from(video_frames) / secs).round() as u32,
+                        queue_ms = video_wait_ms / f64::from(video_frames.max(1)),
+                        drops = link_drops,
+                        "video sent"
+                    );
+                    video_frames = 0;
+                    video_wait_ms = 0.0;
+                    tick_at = Instant::now();
+                }
                 if ticks % 4 == 0 {
                     ping_nonce += 1;
                     let sent_us = session_start.elapsed().as_micros() as u64;
@@ -583,6 +609,18 @@ async fn stream_loop(
                     info!(factor, native_w, native_h, bitrate = decision.bitrate_bps, "scaling capture for the link");
                     params.scale.store(factor, Ordering::Relaxed);
                     params.request_keyframe();
+                }
+                if video_frames > 0 && tick_at.elapsed() >= Duration::from_secs(1) {
+                    let secs = tick_at.elapsed().as_secs_f64();
+                    info!(
+                        fps = (f64::from(video_frames) / secs).round() as u32,
+                        queue_ms = video_wait_ms / f64::from(video_frames.max(1)),
+                        drops = link_drops,
+                        "video sent"
+                    );
+                    video_frames = 0;
+                    video_wait_ms = 0.0;
+                    tick_at = Instant::now();
                 }
                 if ticks % 4 == 0 {
                     let d = decision;

@@ -12,6 +12,11 @@ pub struct VideoFrame {
     pub seq: u64,
     /// Capture timestamp in microseconds since session start (host clock).
     pub pts_us: u64,
+    /// Wall-clock microseconds when this frame left the host. A peer reads it
+    /// to measure one-way delay, which is the transport half of the latency
+    /// budget; absent means the sender predates the field.
+    #[serde(default)]
+    pub sent_us: u64,
     pub keyframe: bool,
     /// One encoded access unit (Annex B for H.264).
     pub data: Bytes,
@@ -133,7 +138,13 @@ mod tests {
         assert_eq!(tag(&WireMessage::Confirm { tag: Bytes(vec![0]) }), 0);
         assert_eq!(tag(&WireMessage::StreamConfig { codec: VideoCodec::H264, width: 1, height: 1, fps: 1 }), 1);
         assert_eq!(
-            tag(&WireMessage::VideoFrame(VideoFrame { seq: 0, pts_us: 0, keyframe: false, data: Bytes(vec![]) })),
+            tag(&WireMessage::VideoFrame(VideoFrame {
+                seq: 0,
+                pts_us: 0,
+                sent_us: 0,
+                keyframe: false,
+                data: Bytes(vec![])
+            })),
             2
         );
         assert_eq!(tag(&WireMessage::Input(InputEvent::MouseMove { x: 0.0, y: 0.0 })), 3);
