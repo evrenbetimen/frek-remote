@@ -2,9 +2,10 @@
 //!
 //! * `GET /ws`: authenticated signaling (device discovery + opaque handshake routing).
 //! * `GET /relay?token=…`: blind TCP/WebSocket relay for UDP-blocked peers.
-//! * `GET /healthz`: liveness.
+//! * `GET /healthz`: liveness (the container healthcheck also performs a `/ws` upgrade).
 //! * UDP STUN Binding responder for server-reflexive address discovery.
 
+pub mod health;
 pub mod relay;
 pub mod state;
 pub mod stun;
