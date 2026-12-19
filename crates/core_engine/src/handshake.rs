@@ -398,7 +398,13 @@ mod tests {
     }
 
     fn caps() -> Capabilities {
-        Capabilities { codecs: vec![VideoCodec::H264], max_width: 3840, max_height: 2160, max_fps: 60 }
+        Capabilities {
+            codecs: vec![VideoCodec::H264],
+            max_width: 3840,
+            max_height: 2160,
+            max_fps: 60,
+            relay_audio: true,
+        }
     }
 
     fn run(viewer_pw: &str, host_pw: &str) -> (SessionSecrets, SessionSecrets) {

@@ -51,6 +51,9 @@ pub struct HostContext {
     /// Start the session with audio enabled. Capture is attached either way so
     /// `host.setAudio` can turn sending on later; only sending is gated.
     pub audio: bool,
+    /// Whether the viewer said it can take audio as records on the relay
+    /// tunnel. A viewer that predates it closes the tunnel on the unknown tag.
+    pub peer_relay_audio: bool,
     pub audio_enabled: watch::Receiver<bool>,
     pub allow_control: watch::Receiver<bool>,
     /// Display to capture; `None` means the primary one.
@@ -337,9 +340,23 @@ async fn stream_loop(
 
     link.sender.send(&WireMessage::ControlPermission { allowed: initially_allowed }).await?;
 
+    // Audio rides the relay as records on the tunnel, but only for a viewer
+    // that said it understands them: an older viewer treats an unknown channel
+    // tag as fatal and would lose the whole session, sound included.
+    let relay_carries_audio = link.kind != LinkKind::Relay || ctx.peer_relay_audio;
+
     // Audio state is announced from what the sender actually does, never from
     // the switch alone.
     match audio_chunks {
+        Some(_) if !relay_carries_audio => {
+            warn!("this viewer cannot take audio over the relay; sending none");
+            ctx.ui.event(UiEvent::Audio {
+                role: SessionRole::Host,
+                enabled: false,
+                capturing: false,
+                reason: Some("this viewer cannot take audio over the relay".into()),
+            });
+        }
         Some(chunks) => spawn_audio_sender(
             ctx.ui.clone(),
             link.sender.clone(),

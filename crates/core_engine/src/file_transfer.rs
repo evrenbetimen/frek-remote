@@ -1088,7 +1088,13 @@ mod tests {
         let session = SessionId::from_random([0x2au8; 16]);
         let viewer_id = DeviceId::try_from("123456789".to_string()).unwrap();
         let host_id = DeviceId::try_from("987654321".to_string()).unwrap();
-        let caps = Capabilities { codecs: vec![VideoCodec::H264], max_width: 1920, max_height: 1080, max_fps: 60 };
+        let caps = Capabilities {
+            codecs: vec![VideoCodec::H264],
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            relay_audio: false,
+        };
         let (viewer_handshake, offer) =
             ViewerHandshake::start(&rng, session.clone(), viewer_id, host_id.clone(), "PW234567", vec![], caps)
                 .unwrap();

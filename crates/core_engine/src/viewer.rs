@@ -208,7 +208,13 @@ async fn attempt(
     let connecting = async {
         let sockets = network::bind_udp(ctx.udp_port).await.map_err(|_| AttemptError::Unreachable)?;
         let candidates = network::gather_candidates(&sockets, &ctx.stun, rng).await;
-        let caps = Capabilities { codecs: ctx.codecs.clone(), max_width: 7680, max_height: 4320, max_fps: 120 };
+        let caps = Capabilities {
+            codecs: ctx.codecs.clone(),
+            max_width: 7680,
+            max_height: 4320,
+            max_fps: 120,
+            relay_audio: true,
+        };
         let (hs, offer) = ViewerHandshake::start(
             rng,
             session.clone(),
