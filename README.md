@@ -38,7 +38,8 @@ frek-remote/
 │           ├── input/         sanitizer, SendInput (Windows), CGEvent (macOS)
 │           ├── host.rs viewer.rs stream.rs router.rs signaling.rs identity.rs
 │           └── ipc.rs         stdio framing to Electron
-├── services/signaling/        Axum: /ws signaling, /relay blind relay, UDP STUN responder
+├── services/signaling/        Axum: /ws signaling, /relay blind relay, UDP STUN responder (+ Dockerfile)
+├── deploy/signaling/          compose, Caddyfile, .env.example, wss smoke test
 ├── apps/desktop/              Electron main/preload + React renderer (WebCodecs)
 └── assets/branding/           logo and app icons (SVG sources, macOS/Windows/Tauri sets)
 ```
@@ -134,11 +135,24 @@ cd apps/desktop && npm test && npm run typecheck
 
 ## Hosting the signaling server
 
-The server needs one public HTTPS/WebSocket endpoint. Its own STUN responder (UDP 3478) is optional: clients can use any
-public STUN server instead, which lets it run behind a tunnel or a PaaS that only forwards HTTP.
+A fresh install defaults to `wss://signal.frek.org/ws`; until a server answers there, every device has to be pointed at
+one. The service needs a single public HTTPS/WebSocket endpoint (TLS at the edge), and optionally UDP 3478 for its own
+STUN responder — clients can use any public STUN server instead.
+
+Production deployment — container image, compose file, TLS edge config, systemd/restart policy, logs, a smoke test and
+the "what the server can see" answer — is in **[docs/signaling-deploy.md](docs/signaling-deploy.md)**, with the files in
+[`deploy/signaling/`](deploy/signaling):
 
 ```sh
-# on an always-on machine, e.g. with a Cloudflare quick tunnel
+cd deploy/signaling && cp .env.example .env   # set REMOTI_RELAY_URL to your public wss://.../relay
+docker compose up -d --build
+node smoke.mjs wss://signal.example.com/ws    # from your own machine, over the internet
+```
+
+For a throwaway endpoint behind a tunnel, the binary alone is enough:
+
+```sh
+# e.g. with a Cloudflare quick tunnel
 cloudflared tunnel --url http://localhost:8080          # prints https://<name>.trycloudflare.com
 REMOTI_LISTEN=127.0.0.1:8080 \
 REMOTI_PUBLIC_STUN=stun.l.google.com:19302,stun1.l.google.com:19302 \
@@ -146,10 +160,10 @@ REMOTI_RELAY_URL=wss://<name>.trycloudflare.com/relay \
   ./remoti-signaling
 ```
 
-In the desktop app, open **Sunucu** in the top bar and enter `wss://<name>.trycloudflare.com/ws` (a bare host or an
-`https://` URL is accepted too). The address is saved in the app's user data folder and the agent reconnects
-immediately; every device that should reach each other must use the same server. Plain `ws://` is only accepted for a
-server on the same machine. `REMOTI_SIGNALING_URL` still sets the default when nothing is saved.
+In the desktop app, open **Sunucu** in the top bar and enter `wss://<name>/ws` (a bare host or an `https://` URL is
+accepted too). The address is saved in the app's user data folder and the agent reconnects immediately; every device
+that should reach each other must use the same server. Plain `ws://` is only accepted for a server on the same machine.
+`REMOTI_SIGNALING_URL` still sets the default when nothing is saved.
 
 ## Releases
 

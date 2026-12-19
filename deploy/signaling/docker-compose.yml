@@ -1,0 +1,53 @@
+# Frek Remote signaling service.
+#
+#   cp .env.example .env      # then edit REMOTI_RELAY_URL and REMOTI_PUBLIC_STUN
+#   docker compose up -d --build
+#   docker compose ps         # "healthy" only once /healthz and a /ws upgrade answer
+#
+# TLS is terminated by the host's edge proxy (Caddyfile or nginx.conf next to
+# this file); the container only speaks HTTP/WebSocket on loopback + UDP STUN.
+# Full instructions: docs/signaling-deploy.md
+name: frek-signaling
+
+services:
+  signaling:
+    build:
+      context: ../..
+      dockerfile: services/signaling/Dockerfile
+    image: frek-signaling:0.2.0
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Kept explicit so a stray value in .env cannot move the listener off the
+      # ports published below.
+      REMOTI_LISTEN: 0.0.0.0:8080
+      REMOTI_STUN_LISTEN: 0.0.0.0:3478
+    ports:
+      # Only the edge proxy on this host talks to the service; nothing else
+      # should reach the plaintext port from the internet.
+      - 127.0.0.1:8080:8080
+      # Optional built-in STUN responder. Remove this line if you advertise
+      # public STUN servers instead (REMOTI_PUBLIC_STUN); agents then need no
+      # inbound UDP to this host at all.
+      - 0.0.0.0:3478:3478/udp
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    # Mirrors the image HEALTHCHECK (`remoti-signaling --healthcheck …`), shown
+    # here so the probe is visible without opening the Dockerfile.
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/remoti-signaling", "--healthcheck", "http://127.0.0.1:8080"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3

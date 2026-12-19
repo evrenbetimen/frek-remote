@@ -146,8 +146,9 @@ After granting, the app picks the permission up on the next event without a rest
 ## Before you publish a build
 
 * The default signaling server is `signal.frek.org`, which **has no DNS record
-  yet**. A fresh install cannot reach it until that host exists — tell testers to
-  set a reachable server in the app's server dialog (a local
+  yet**. A fresh install cannot reach it until a server answers at that name —
+  see [docs/signaling-deploy.md](docs/signaling-deploy.md) for deploying one. Tell
+  testers to set a reachable server in the app's server dialog until then (a local
   `remoti-signaling` works: run it with `--listen 127.0.0.1:18080` and use
   `ws://127.0.0.1:18080/ws`).
 * There is no auto-update; a new release replaces `/Applications/Frek Remote.app`.
