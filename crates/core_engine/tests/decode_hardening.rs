@@ -67,6 +67,7 @@ fn seed_wire() -> Vec<Vec<u8>> {
         encode_binary(&WireMessage::StreamConfig { codec: VideoCodec::H264, width: 1920, height: 1080, fps: 60 })
             .unwrap(),
         encode_binary(&WireMessage::VideoFrame(VideoFrame {
+            sent_us: 0,
             seq: 1,
             pts_us: 2,
             keyframe: true,
