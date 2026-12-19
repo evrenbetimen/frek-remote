@@ -371,9 +371,12 @@ async fn stream_loop(
     // has granted control, so a viewer cannot push into a host that revoked it.
     let clip_gate = Arc::new(std::sync::Mutex::new(crate::clipboard::Gate::default()));
     let clip_allowed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // One scope per session attempt: a reconnect starts a new session, and the
+    // previous watcher must not keep polling the pasteboard with a dead link.
+    let clipboard_session = crate::clipboard::session_scope(&ctx.cancel);
     if let Err(e) = crate::clipboard::spawn_watcher(
         link.sender.clone(),
-        ctx.cancel.clone(),
+        clipboard_session.token(),
         clip_gate.clone(),
         clip_allowed.clone(),
         ctx.ui.clone(),

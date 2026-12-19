@@ -147,6 +147,30 @@ mod tests {
     }
 
     /// Applying a value from the peer must not echo it back.
+    /// A watcher that outlives its session keeps a link sender and a
+    /// pasteboard poll alive forever, so the scope must cancel on every path.
+    #[test]
+    fn a_session_scope_cancels_when_the_session_ends() {
+        let agent = tokio_util::sync::CancellationToken::new();
+        let watcher = {
+            let session = session_scope(&agent);
+            let token = session.token();
+            assert!(!token.is_cancelled());
+            token
+        };
+        assert!(watcher.is_cancelled(), "the session's watcher must stop with the session");
+        assert!(!agent.is_cancelled(), "one session ending must not stop the agent");
+    }
+
+    #[test]
+    fn stopping_the_agent_still_stops_its_session() {
+        let agent = tokio_util::sync::CancellationToken::new();
+        let session = session_scope(&agent);
+        let token = session.token();
+        agent.cancel();
+        assert!(token.is_cancelled());
+    }
+
     #[test]
     fn applied_values_do_not_echo() {
         let mut gate = Gate::default();
@@ -155,6 +179,33 @@ mod tests {
         assert_eq!(gate.offer("from the peer", t0), Offer::Duplicate);
         assert_eq!(gate.due(t0 + CLIPBOARD_DEBOUNCE), None);
     }
+}
+
+/// A cancellation token that follows one session, not the whole process.
+///
+/// The watcher runs on a plain thread and only stops when its token is
+/// cancelled, so the token has to die with the session that started it: a
+/// token owned by the agent instead leaves one watcher per reconnect, each
+/// still holding a link sender and still polling the pasteboard forever.
+pub struct SessionScope(tokio_util::sync::CancellationToken);
+
+impl SessionScope {
+    /// The token to hand to whatever runs for this session.
+    pub fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.0.clone()
+    }
+}
+
+impl Drop for SessionScope {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// Starts a session scope under `parent`, so stopping the agent still stops the
+/// session, and the session ending stops only its own work.
+pub fn session_scope(parent: &tokio_util::sync::CancellationToken) -> SessionScope {
+    SessionScope(parent.child_token())
 }
 
 /// Watches the local pasteboard and sends changes, while applying what the peer
