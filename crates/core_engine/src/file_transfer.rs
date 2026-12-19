@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use quinn::{RecvStream, SendStream};
 use remoti_proto::decode_binary;
 use remoti_proto::encode_binary;
 use remoti_proto::wire::{FileHeader, WireMessage};
@@ -32,7 +31,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::ipc::{FileDirection, FileState, SessionRole, UiEvent, UiSink};
-use crate::transport::{FileStreams, SecureSender};
+use crate::transport::{FileIoError, FileSink, FileSource, FileStream, FileStreams, SecureSender};
 
 /// 64 KiB per record: far inside the record cap, one `write_all` per chunk so
 /// QUIC flow control does the pacing.
@@ -180,14 +179,14 @@ enum RecordError {
     Io(String),
 }
 
-async fn write_record(send: &mut SendStream, body: &[u8]) -> Result<(), quinn::WriteError> {
+async fn write_record(send: &mut dyn FileSink, body: &[u8]) -> Result<(), FileIoError> {
     send.write_all(&(body.len() as u32).to_le_bytes()).await?;
     send.write_all(body).await
 }
 
 /// Reads one length-prefixed record. `Ok(None)` means the terminator (a
 /// zero-length record): the sender finished cleanly.
-async fn read_record(recv: &mut RecvStream, max: usize) -> Result<Option<Vec<u8>>, RecordError> {
+async fn read_record(recv: &mut dyn FileSource, max: usize) -> Result<Option<Vec<u8>>, RecordError> {
     let mut len_buf = [0u8; 4];
     read_exact(recv, &mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
@@ -202,23 +201,24 @@ async fn read_record(recv: &mut RecvStream, max: usize) -> Result<Option<Vec<u8>
     Ok(Some(body))
 }
 
-async fn read_exact(recv: &mut RecvStream, buf: &mut [u8]) -> Result<(), RecordError> {
+async fn read_exact(recv: &mut dyn FileSource, buf: &mut [u8]) -> Result<(), RecordError> {
+    // A transport that stops mid-record is a truncation, and a truncated file
+    // must never be renamed into place.
     match recv.read_exact(buf).await {
         Ok(()) => Ok(()),
-        Err(quinn::ReadExactError::FinishedEarly(_)) => Err(RecordError::Truncated),
-        Err(quinn::ReadExactError::ReadError(e)) => Err(RecordError::Io(e.to_string())),
+        Err(FileIoError::Closed) => Err(RecordError::Truncated),
     }
 }
 
-async fn write_verdict(send: &mut SendStream, code: u8, reason: &str) {
+async fn write_verdict(send: &mut dyn FileSink, code: u8, reason: &str) {
     let _ = send.write_all(&[code]).await;
     if !reason.is_empty() {
         let _ = write_record(send, reason.as_bytes()).await;
     }
-    let _ = send.finish();
+    send.finish().await;
 }
 
-async fn read_verdict(recv: &mut RecvStream) -> Option<(u8, String)> {
+async fn read_verdict(recv: &mut dyn FileSource) -> Option<(u8, String)> {
     let mut code = [0u8; 1];
     match timeout(VERDICT_WAIT, recv.read_exact(&mut code)).await {
         Ok(Ok(())) => {}
@@ -274,8 +274,6 @@ struct Inner {
     role: SessionRole,
     sender: SecureSender,
     dir: PathBuf,
-    /// The relay moves records only; a file offer there has to say so.
-    relay: bool,
     open_tx: mpsc::Sender<crate::transport::FileOpenRequest>,
     accept: Mutex<Option<mpsc::Receiver<crate::transport::FileStream>>>,
     next_id: AtomicU64,
@@ -284,21 +282,13 @@ struct Inner {
 }
 
 impl FileManager {
-    pub fn new(
-        mut streams: FileStreams,
-        role: SessionRole,
-        ui: UiSink,
-        sender: SecureSender,
-        dir: PathBuf,
-        kind: crate::transport::LinkKind,
-    ) -> Self {
+    pub fn new(mut streams: FileStreams, role: SessionRole, ui: UiSink, sender: SecureSender, dir: PathBuf) -> Self {
         Self {
             inner: Arc::new(Inner {
                 ui,
                 role,
                 sender,
                 dir,
-                relay: kind == crate::transport::LinkKind::Relay,
                 open_tx: streams.open_tx.clone(),
                 accept: Mutex::new(streams.take_accept()),
                 next_id: AtomicU64::new(1),
@@ -392,14 +382,10 @@ impl FileManager {
         token
     }
 
-    /// Why no stream could be obtained. A relay session is a fact the user can
-    /// act on; a closed session is simply over.
+    /// Why no stream could be obtained. Every transport carries files now, so
+    /// the only cause left is a session that ended before the transfer started.
     fn no_stream_reason(&self) -> String {
-        if self.inner.relay {
-            "dosya aktarımı doğrudan bağlantı gerektirir (aktarma sunucusu dosya taşımaz)".to_string()
-        } else {
-            "oturum kapandı".to_string()
-        }
+        "the session closed before the transfer could start".to_string()
     }
 
     fn unregister(&self, id: u64) {
@@ -521,7 +507,7 @@ impl FileManager {
         });
     }
 
-    async fn run_send(&self, id: u64, path: PathBuf, name: String, size: u64, streams: (SendStream, RecvStream)) {
+    async fn run_send(&self, id: u64, path: PathBuf, name: String, size: u64, streams: FileStream) {
         let token = self.register(id);
         let (mut send, mut recv) = streams;
         let result = send_body(&mut send, &mut recv, &path, id, size, &token, |bytes| {
@@ -551,7 +537,7 @@ impl FileManager {
         self.unregister(id);
     }
 
-    fn spawn_receive(&self, mut send: SendStream, mut recv: RecvStream) {
+    fn spawn_receive(&self, mut send: Box<dyn FileSink>, mut recv: Box<dyn FileSource>) {
         let manager = self.clone();
         tokio::spawn(async move {
             let header = match timeout(OPEN_WAIT, read_record(&mut recv, MAX_HEADER_RECORD)).await {
@@ -734,8 +720,8 @@ fn file_total(path: &Path) -> u64 {
 /// reads the receiver's verdict. Progress is reported through `progress` with at
 /// most one call per [`PROGRESS_STEP`] and [`PROGRESS_INTERVAL`].
 async fn send_body(
-    send: &mut SendStream,
-    recv: &mut RecvStream,
+    send: &mut dyn FileSink,
+    recv: &mut dyn FileSource,
     path: &Path,
     id: u64,
     size: u64,
@@ -754,7 +740,7 @@ async fn send_body(
     progress(0);
     loop {
         if token.is_cancelled() {
-            let _ = send.reset(quinn::VarInt::from_u32(0));
+            send.abort().await;
             return Err(TransferError::Cancelled);
         }
         let n = match file.read(&mut buf).await {
@@ -775,12 +761,12 @@ async fn send_body(
     }
     if sent != size {
         // The file changed size under us; do not pretend it was delivered.
-        let _ = send.reset(quinn::VarInt::from_u32(0));
+        send.abort().await;
         return Err(TransferError::Failed(format!("dosya değişti: {sent} / {size} bayt okundu")));
     }
     // Zero-length record: the receiver treats this as a clean end.
     send.write_all(&0u32.to_le_bytes()).await.map_err(|e| TransferError::PeerStopped(e.to_string()))?;
-    send.finish().map_err(|e| TransferError::PeerStopped(e.to_string()))?;
+    send.finish().await;
     match read_verdict(recv).await {
         Some((VERDICT_OK, _)) => Ok(sent),
         Some((code, reason)) => Err(match code {
@@ -809,7 +795,7 @@ fn should_report(total: u64, last_total: &mut u64, last_at: &mut Instant) -> boo
 /// is a truncation: the sender died, and a short file must never be renamed into
 /// place.
 async fn receive_body(
-    recv: &mut RecvStream,
+    recv: &mut dyn FileSource,
     file: &mut tokio::fs::File,
     expected: u64,
     token: &CancellationToken,
@@ -821,7 +807,7 @@ async fn receive_body(
     progress(0);
     loop {
         if token.is_cancelled() {
-            let _ = recv.stop(quinn::VarInt::from_u32(0));
+            recv.stop().await;
             return Err(TransferError::Cancelled);
         }
         let record = match read_record(recv, CHUNK).await {
@@ -855,7 +841,6 @@ pub fn is_plain_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::LinkKind;
     use remoti_proto::peer::VideoCodec;
 
     /// End-to-end over a real QUIC session: one file, both managers wired the way a
@@ -874,15 +859,14 @@ mod tests {
         let (host_ui, mut host_out) = crate::ipc::ui_channel();
         let host_files = host_link.files.take().unwrap();
         let host_sender = host_link.sender.clone();
-        let host_manager =
-            FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone(), LinkKind::Quic);
+        let host_manager = FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone());
         host_manager.start(None);
 
         let (viewer_ui, _viewer_out) = crate::ipc::ui_channel();
         let viewer_files = viewer_link.files.take().unwrap();
         let viewer_sender = viewer_link.sender.clone();
         let viewer_manager =
-            FileManager::new(viewer_files, SessionRole::Viewer, viewer_ui, viewer_sender, scratch("v"), LinkKind::Quic);
+            FileManager::new(viewer_files, SessionRole::Viewer, viewer_ui, viewer_sender, scratch("v"));
         viewer_manager.start(None);
         viewer_manager.send_file(src.clone());
 
@@ -926,8 +910,7 @@ mod tests {
         let (host_ui, mut host_out) = crate::ipc::ui_channel();
         let host_files = host_link.files.take().unwrap();
         let host_sender = host_link.sender.clone();
-        let host_manager =
-            FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone(), LinkKind::Quic);
+        let host_manager = FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone());
         host_manager.start(None);
         let host_cancel = host_manager.clone();
 
@@ -935,7 +918,7 @@ mod tests {
         let viewer_files = viewer_link.files.take().unwrap();
         let viewer_sender = viewer_link.sender.clone();
         let viewer_manager =
-            FileManager::new(viewer_files, SessionRole::Viewer, viewer_ui, viewer_sender, scratch("v"), LinkKind::Quic);
+            FileManager::new(viewer_files, SessionRole::Viewer, viewer_ui, viewer_sender, scratch("v"));
         viewer_manager.start(None);
         viewer_manager.send_file(src.clone());
 
@@ -1011,8 +994,7 @@ mod tests {
         let (host_ui, mut host_out) = crate::ipc::ui_channel();
         let host_files = host_link.files.take().unwrap();
         let host_sender = host_link.sender.clone();
-        let host_manager =
-            FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone(), LinkKind::Quic);
+        let host_manager = FileManager::new(host_files, SessionRole::Host, host_ui, host_sender, dst_dir.clone());
         host_manager.start(None);
 
         // Ask the transport for a stream exactly as the sender does, then claim a

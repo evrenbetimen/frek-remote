@@ -112,6 +112,9 @@ pub enum Channel {
     Control = 1,
     Video = 2,
     Audio = 3,
+    /// File data on a transport that has no streams of its own (the relay).
+    /// Records on this channel carry their own framing, not a [`WireMessage`].
+    File = 4,
 }
 
 #[cfg(test)]

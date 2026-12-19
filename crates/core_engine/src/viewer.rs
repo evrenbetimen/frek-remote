@@ -394,14 +394,8 @@ async fn stream_loop(
     // Files ride their own streams; the control channel below keeps carrying
     // input and clipboard while a transfer is in flight.
     let files = link.take_files().map(|streams| {
-        let manager = FileManager::new(
-            streams,
-            SessionRole::Viewer,
-            ctx.ui.clone(),
-            link.sender.clone(),
-            ctx.file_dir.clone(),
-            link.kind,
-        );
+        let manager =
+            FileManager::new(streams, SessionRole::Viewer, ctx.ui.clone(), link.sender.clone(), ctx.file_dir.clone());
         manager.start(Some(ctx.file_commands.clone()));
         manager
     });
