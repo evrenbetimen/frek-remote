@@ -356,7 +356,7 @@ async fn stream_loop(
                 role: SessionRole::Host,
                 enabled: false,
                 capturing: false,
-                reason: Some("bu arka uçta ses yakalama yok".into()),
+                reason: Some("audio capture is not available in this backend".into()),
             });
         }
     }
@@ -365,9 +365,12 @@ async fn stream_loop(
     // always sends; whatever the viewer sends is applied locally.
     let clip_gate = Arc::new(std::sync::Mutex::new(crate::clipboard::Gate::default()));
     let clip_allowed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    // Scoped to this session: when the loop below returns, for any reason, the
+    // watcher stops instead of outliving the link it was sending on.
+    let clipboard_session = crate::clipboard::session_scope(&ctx.cancel);
     if let Err(e) = crate::clipboard::spawn_watcher(
         link.sender.clone(),
-        ctx.cancel.clone(),
+        clipboard_session.token(),
         clip_gate.clone(),
         clip_allowed,
         ctx.ui.clone(),
@@ -668,7 +671,7 @@ fn spawn_audio_sender(
                             role: SessionRole::Host,
                             enabled: on,
                             capturing: false,
-                            reason: Some("ses yakalama durdu".into()),
+                            reason: Some("audio capture stalled".into()),
                         });
                     }
                     continue;
