@@ -70,7 +70,13 @@ async fn main() -> anyhow::Result<()> {
     }
     println!("guessing as {me} against {host}");
 
-    let caps = Capabilities { codecs: vec![VideoCodec::H264], max_width: 1920, max_height: 1080, max_fps: 60 };
+    let caps = Capabilities {
+        codecs: vec![VideoCodec::H264],
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        relay_audio: true,
+    };
     let started = Instant::now();
     let mut sent = 0u64;
     let mut rejected_by_host = 0u64;

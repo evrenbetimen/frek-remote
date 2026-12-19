@@ -90,23 +90,29 @@ where
 
     let writer = async {
         let mut tick = interval(STATS_INTERVAL);
+        // Audio is the smallest and the most time-sensitive channel, so it
+        // goes before video: a tunnel that is busy with frames must not make
+        // sound arrive late. An empty audio queue clears its sender, and a
+        // closed one just stops being a candidate instead of ending the pump.
+        let mut audio_open = true;
         loop {
-            // `biased`: drain control before video so input never waits behind frames.
+            // `biased`: control first so input never waits, then audio, then
+            // whatever video fits.
             tokio::select! {
                 biased;
                 rec = control_rx.recv() => {
                     let Some(rec) = rec else { return };
                     if sink.send(frame(Channel::Control, rec)).await.is_err() { return }
                 }
+                rec = audio_rx.recv(), if audio_open => match rec {
+                    Some(rec) => {
+                        if sink.send(frame(Channel::Audio, rec)).await.is_err() { return }
+                    }
+                    None => audio_open = false,
+                },
                 rec = video_rx.recv() => {
                     let Some(rec) = rec else { return };
                     if sink.send(frame(Channel::Video, rec)).await.is_err() { return }
-                }
-                rec = audio_rx.recv() => {
-                    // Audio stays off the relay: the tunnel carries no
-                    // per-stream capability, and an older peer closes the whole
-                    // pump on an unknown tag. Dropping it keeps video alive.
-                    let Some(_rec) = rec else { return };
                 }
                 _ = tick.tick() => {
                     let snapshot = TransportStats { video_backlog: video_rx.len(), ..TransportStats::default() };
@@ -168,4 +174,59 @@ where
     cancel.cancel();
     done.cancel();
     info!("relay tunnel closed");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    /// The tunnel as the pump sees it: our end driven directly, the peer end
+    /// read as WebSocket messages.
+    async fn pump_pair() -> (RawLink, tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>) {
+        let (ours, theirs) = tokio::io::duplex(1 << 16);
+        let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(ours, Role::Server, None).await;
+        let (link, pump) = raw_link(LinkKind::Relay, CancellationToken::new());
+        tokio::spawn(run_pump(ws, pump));
+        let peer = tokio_tungstenite::WebSocketStream::from_raw_socket(theirs, Role::Client, None).await;
+        (link, peer)
+    }
+
+    async fn next_frame(peer: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>) -> Vec<u8> {
+        let msg = timeout(Duration::from_secs(2), peer.next())
+            .await
+            .expect("the pump went quiet")
+            .expect("the pump closed")
+            .expect("websocket error");
+        match msg {
+            Message::Binary(bytes) => bytes.to_vec(),
+            other => panic!("expected a binary frame, got {other:?}"),
+        }
+    }
+
+    /// A relayed session used to be silent: audio records were dropped on the
+    /// floor here, so a viewer that fell back to the relay lost sound without
+    /// anything saying why.
+    #[tokio::test]
+    async fn audio_rides_the_relay_tunnel() {
+        let (link, mut peer) = pump_pair().await;
+        link.audio_tx.send(vec![9, 8, 7]).await.expect("audio queue");
+        let bytes = next_frame(&mut peer).await;
+        assert_eq!(bytes[0], Channel::Audio as u8, "audio must keep its channel tag");
+        assert_eq!(&bytes[1..], &[9, 8, 7], "the record must cross unchanged");
+    }
+
+    /// The audio sender closes when capture stops; that must not take the video
+    /// and input paths down with it.
+    #[tokio::test]
+    async fn a_closed_audio_channel_does_not_end_the_tunnel() {
+        let (link, mut peer) = pump_pair().await;
+        let RawLink { audio_tx, control_tx, .. } = link;
+        drop(audio_tx);
+        control_tx.send(vec![1, 2, 3]).await.expect("control queue");
+        let bytes = next_frame(&mut peer).await;
+        assert_eq!(bytes[0], Channel::Control as u8);
+        assert_eq!(&bytes[1..], &[1, 2, 3]);
+    }
 }

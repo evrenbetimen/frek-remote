@@ -63,6 +63,12 @@ pub struct Capabilities {
     pub max_width: u32,
     pub max_height: u32,
     pub max_fps: u16,
+    /// Whether this viewer understands audio records on the relay tunnel. An
+    /// older viewer closes the whole tunnel on a channel tag it does not know,
+    /// so a host must not send audio to it; absence means no, which keeps the
+    /// field backward compatible in both directions.
+    #[serde(default)]
+    pub relay_audio: bool,
 }
 
 /// Viewer -> host.
@@ -118,4 +124,37 @@ pub enum PeerSignal {
     Reject(RejectReason),
     /// Ends the session (either side).
     Bye,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps() -> Capabilities {
+        Capabilities {
+            codecs: vec![VideoCodec::H264],
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            relay_audio: true,
+        }
+    }
+
+    /// A viewer from before relay audio exists sends no such field: the host
+    /// must read that as "no" rather than refusing the offer.
+    #[test]
+    fn an_offer_without_relay_audio_still_parses() {
+        let json = serde_json::to_string(&caps()).expect("serialize");
+        let without = json.replace(",\"relay_audio\":true", "");
+        assert_ne!(without, json, "the field must be in the serialized form");
+        let parsed: Capabilities = serde_json::from_str(&without).expect("an older offer must parse");
+        assert!(!parsed.relay_audio, "absence means the viewer cannot take it");
+    }
+
+    #[test]
+    fn relay_audio_survives_a_round_trip() {
+        let json = serde_json::to_string(&caps()).expect("serialize");
+        let parsed: Capabilities = serde_json::from_str(&json).expect("parse");
+        assert_eq!(parsed, caps());
+    }
 }

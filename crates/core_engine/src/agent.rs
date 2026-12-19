@@ -566,6 +566,7 @@ impl Agent {
             codec: self.cfg.codec,
             rate: self.cfg.rate,
             audio: self.cfg.audio,
+            peer_relay_audio: offer.capabilities.relay_audio,
             audio_enabled: h.audio.subscribe(),
             allow_control: h.allow_control.subscribe(),
             display: h.display.subscribe(),

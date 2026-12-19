@@ -237,6 +237,7 @@ def main():
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--work-dir", default="/tmp/soak-work")
     ap.add_argument("--die-every", type=float, default=0, help="kill a connecting viewer mid-handshake, every N seconds")
+    ap.add_argument("--force-relay", action="store_true", help="make the viewer take the TCP relay fallback")
     ap.add_argument("--motion", action="store_true", help="keep a window animating so video frames actually flow")
     ap.add_argument("--tone", action="store_true", help="play a quiet looping tone so audio capture has input")
     args = ap.parse_args()
@@ -289,11 +290,12 @@ def main():
         return 1
     print(f"hosting {device_id}")
 
+    viewer_args = ["--signaling", url, "--ephemeral-identity", "--recv-dir", os.path.join(args.work_dir, "vrecv")]
+    if args.force_relay:
+        viewer_args.append("--force-relay")
+
     def start_viewer():
-        v = Agent(
-            ["--signaling", url, "--ephemeral-identity", "--recv-dir", os.path.join(args.work_dir, "vrecv")],
-            os.path.join(args.work_dir, "viewer.log"),
-        )
+        v = Agent(viewer_args, os.path.join(args.work_dir, "viewer.log"))
         v.send({"type": "viewer.connect", "deviceId": device_id, "password": password})
         return v
 
@@ -397,6 +399,8 @@ def main():
             "viewer_connects": viewer.counter("session"),
             "restarts": restarts,
             "clipboard_events": host.counter("clipboard") + viewer.counter("clipboard"),
+            "transport": (viewer.last("session") or {}).get("transport") or "none",
+            "rtt_ms": stats.get("rttMs", 0),
             "audio": "on/" + ("flowing" if heard.get("capturing") else (heard.get("reason") or "silent"))
             if heard.get("enabled")
             else "off/" + (heard.get("reason") or "silent"),

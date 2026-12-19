@@ -44,7 +44,13 @@ fn seed_signals() -> Vec<Vec<u8>> {
         x25519: vec![9u8; 32].into(),
         mlkem_ek: vec![3u8; 1184].into(),
         candidates: vec![Candidate { addr: "198.51.100.4:4433".parse().unwrap(), kind: CandidateKind::Host }],
-        capabilities: Capabilities { codecs: vec![VideoCodec::H264], max_width: 1920, max_height: 1080, max_fps: 60 },
+        capabilities: Capabilities {
+            codecs: vec![VideoCodec::H264],
+            max_width: 1920,
+            max_height: 1080,
+            max_fps: 60,
+            relay_audio: false,
+        },
     });
     let mut out = vec![
         encode_binary(&offer).unwrap(),
@@ -224,7 +230,13 @@ fn oversized_offers_are_rejected_before_key_exchange() {
     let host = DeviceId::try_from("987654321".to_string()).unwrap();
     let session = SessionId::from_random([3u8; 16]);
     let rng = ring::rand::SystemRandom::new();
-    let caps = Capabilities { codecs: vec![VideoCodec::H264], max_width: 1920, max_height: 1080, max_fps: 60 };
+    let caps = Capabilities {
+        codecs: vec![VideoCodec::H264],
+        max_width: 1920,
+        max_height: 1080,
+        max_fps: 60,
+        relay_audio: false,
+    };
     let base = remoti_proto::peer::Offer {
         protocol: remoti_proto::PROTOCOL_VERSION,
         viewer,
@@ -294,6 +306,7 @@ fn hostile_but_well_formed_offers_are_rejected_cheaply() {
                 max_width: rng.below(100_000) as u32,
                 max_height: rng.below(100_000) as u32,
                 max_fps: rng.below(1_000) as u16,
+                relay_audio: rng.below(2) == 1,
             },
         };
         let started = std::time::Instant::now();
