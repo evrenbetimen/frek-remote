@@ -3,9 +3,10 @@
 /// `--agent <path>` overrides the agent binary, `--signaling <url>` overrides
 /// (without persisting) the server, `--auto-host` / `--auto-connect <id>` drive
 /// the UI once signaling is up, `--send-file <path>` offers a file the way the
-/// panel's button does once a session is up, and `--exit-after <seconds>`
-/// closes the app afterwards. They exist so the shell can be exercised without
-/// a mouse; the resulting session and transfer are real ones.
+/// panel's button does once a session is up, `--exit-after <seconds>` closes
+/// the app afterwards, and `--frame-trace` writes one JSON line per second
+/// about the frame path to stderr. They exist so the shell can be exercised
+/// without a mouse; the resulting session and transfer are real ones.
 library;
 
 class LaunchOptions {
@@ -22,6 +23,7 @@ class LaunchOptions {
     this.audio = false,
     this.selectDisplay,
     this.sendFile,
+    this.frameTrace = false,
   });
 
   final String? agentPath;
@@ -51,6 +53,10 @@ class LaunchOptions {
   /// panel's button does after the file picker resolves.
   final String? sendFile;
 
+  /// `--frame-trace`: write the shell's per-second frame-path line to stderr.
+  /// Diagnostic only; it never changes what the shell decodes or presents.
+  final bool frameTrace;
+
   /// Extra arguments for `remoti-agent` (currently just the capture backend).
   List<String> get agentArgs => [if (capture != null) ...['--capture', capture!]];
 
@@ -64,6 +70,7 @@ class LaunchOptions {
     String? sendFile;
     var autoHost = false;
     var audio = false;
+    var frameTrace = false;
     int? selectDisplay;
     Duration? exitAfter;
     Duration? decodeFaultAfter;
@@ -104,6 +111,8 @@ class LaunchOptions {
           sendFile = take('--send-file');
         case '--auto-host':
           autoHost = true;
+        case '--frame-trace':
+          frameTrace = true;
         case '--audio':
           audio = true;
         case '--exit-after':
@@ -124,6 +133,7 @@ class LaunchOptions {
       audio: audio,
       selectDisplay: selectDisplay,
       sendFile: sendFile,
+      frameTrace: frameTrace,
     );
   }
 }

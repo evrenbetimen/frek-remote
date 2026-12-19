@@ -36,6 +36,22 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
   /// Test hook: corrupt the next access unit to exercise the recovery path.
   private var corruptNext = false
 
+  // Frame-path tracing. Off unless the shell asks for it; while off every hook
+  // below is one boolean test, so decoding and presenting are unchanged.
+  private var traceEnabled = false
+  private var traceTimer: Timer?
+  private var traceDecoded = 0
+  private var traceCoalesced = 0
+  /// `[pts, decode, hold, gap]` per picture the engine pulled, in microseconds.
+  private var traceSamples: [[Int64]] = []
+  /// Submit time of each access unit, keyed by pts, for the decode/hold split.
+  private var traceSubmittedAt: [UInt64: UInt64] = [:]
+  private var traceLastPresentUs: UInt64 = 0
+  /// Bookkeeping for the picture currently held for the engine.
+  private var latestPtsUs: UInt64 = 0
+  private var latestSubmittedUs: UInt64 = 0
+  private var latestDecodeUs: UInt64 = 0
+
   public static func register(with registrar: FlutterPluginRegistrar) {
     let plugin = FrekVideoPlugin()
     plugin.registry = registrar.textures
@@ -72,6 +88,10 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
         result(
           FlutterError(code: "decode", message: "\(error)", details: nil))
       }
+    case "setTrace":
+      let enabled = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
+      setTrace(enabled)
+      result(nil)
     case "debugCorruptNext":
       lock.lock()
       corruptNext = true
@@ -92,7 +112,74 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
     defer { lock.unlock() }
     guard let buffer = latest else { return nil }
     latest = nil
+    if traceEnabled {
+      // This is the shell's only sight of the present edge: the engine takes
+      // the picture for the frame it is compositing right now.
+      let now = Self.monotonicUs()
+      let gap = traceLastPresentUs == 0 ? 0 : now &- traceLastPresentUs
+      let hold = latestSubmittedUs == 0 ? 0 : now &- latestSubmittedUs
+      traceSamples.append([
+        Int64(bitPattern: latestPtsUs), Int64(bitPattern: latestDecodeUs), Int64(bitPattern: hold),
+        Int64(bitPattern: gap),
+      ])
+      traceLastPresentUs = now
+    }
     return Unmanaged.passRetained(buffer)
+  }
+
+  // MARK: - Frame-path tracing
+
+  /// Microseconds on a monotonic clock; only differences of these are used.
+  private static func monotonicUs() -> UInt64 {
+    DispatchTime.now().uptimeNanoseconds / 1000
+  }
+
+  private func setTrace(_ enabled: Bool) {
+    lock.lock()
+    traceEnabled = enabled
+    traceDecoded = 0
+    traceCoalesced = 0
+    traceSamples.removeAll()
+    traceSubmittedAt.removeAll()
+    traceLastPresentUs = 0
+    lock.unlock()
+    traceTimer?.invalidate()
+    traceTimer = nil
+    guard enabled else { return }
+    DispatchQueue.main.async { [weak self] in
+      guard let self, self.traceEnabled else { return }
+      self.traceTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+        self?.emitTraceWindow()
+      }
+    }
+  }
+
+  /// Hands one second of present-stage counters to Dart and starts the next.
+  private func emitTraceWindow() {
+    lock.lock()
+    let decoded = traceDecoded
+    let coalesced = traceCoalesced
+    let samples = traceSamples
+    traceDecoded = 0
+    traceCoalesced = 0
+    traceSamples.removeAll(keepingCapacity: true)
+    // An access unit that never produced a picture (a decode failure, or the
+    // parameter-set pre-roll) would otherwise leak its submit time.
+    let now = Self.monotonicUs()
+    if now > 5_000_000 {
+      let cutoff = now - 5_000_000
+      traceSubmittedAt = traceSubmittedAt.filter { $0.value >= cutoff }
+    }
+    lock.unlock()
+    guard decoded > 0 || !samples.isEmpty else { return }
+    channel?.invokeMethod(
+      "trace",
+      arguments: [
+        "decoded": decoded,
+        "presented": samples.count,
+        "coalesced": coalesced,
+        "samples": samples,
+      ])
   }
 
   // MARK: - Session management
@@ -106,6 +193,8 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
     decodedFrames = 0
     droppedFrames = 0
     latest = nil
+    traceSubmittedAt.removeAll()
+    traceLastPresentUs = 0
     lock.unlock()
   }
 
@@ -120,8 +209,13 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
   private func teardown() {
     teardownSession()
     parameterSets = nil
+    traceTimer?.invalidate()
+    traceTimer = nil
     lock.lock()
     latest = nil
+    traceEnabled = false
+    traceSamples.removeAll()
+    traceSubmittedAt.removeAll()
     lock.unlock()
     if textureId >= 0 {
       registry?.unregisterTexture(textureId)
@@ -160,6 +254,7 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
     lock.lock()
     let corrupt = corruptNext
     corruptNext = false
+    if traceEnabled { traceSubmittedAt[ptsUs] = Self.monotonicUs() }
     lock.unlock()
     if corrupt, data.count > 64 {
       // Simulated damage: keep the header, wreck the slice payload.
@@ -365,13 +460,24 @@ public class FrekVideoPlugin: NSObject, FlutterPlugin, FlutterTexture {
   }
 
   /// Called from VideoToolbox's own queue.
-  fileprivate func deliver(_ image: CVImageBuffer) {
+  fileprivate func deliver(_ image: CVImageBuffer, ptsUs: UInt64) {
     lock.lock()
+    // A picture still held here was replaced before the engine ever took it,
+    // i.e. it never reached the screen.
+    let replaced = latest != nil
     latest = image
     decodedFrames += 1
     let frames = decodedFrames
     let width = reportedWidth
     let height = reportedHeight
+    if traceEnabled {
+      traceDecoded += 1
+      if replaced { traceCoalesced += 1 }
+      latestPtsUs = ptsUs
+      latestSubmittedUs = traceSubmittedAt.removeValue(forKey: ptsUs) ?? 0
+      latestDecodeUs =
+        latestSubmittedUs == 0 ? 0 : Self.monotonicUs() &- latestSubmittedUs
+    }
     lock.unlock()
 
     DispatchQueue.main.async { [weak self] in
@@ -465,6 +571,10 @@ private func frekDecodeCallback(
     return
   }
   if let imageBuffer {
-    plugin.deliver(imageBuffer)
+    // The timing info handed to VideoToolbox round-trips unchanged, so the pts
+    // identifies the access unit this picture came from.
+    let ptsUs =
+      presentationTimeStamp.timescale == 1_000_000 ? UInt64(max(0, presentationTimeStamp.value)) : 0
+    plugin.deliver(imageBuffer, ptsUs: ptsUs)
   }
 }
