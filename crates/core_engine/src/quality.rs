@@ -22,6 +22,19 @@ pub const MIN_BPP: f64 = 0.035;
 /// A resolution step up must hold this long, which is long enough that a single
 /// burst of loss cannot start a flap.
 pub const RECOVER_HOLD: Duration = Duration::from_secs(3);
+/// How far the budget has to fall below the line before the picture shrinks.
+/// Degrading on the exact threshold makes the advisor and the rate controller
+/// fight: the smaller frame frees bandwidth, the controller spends it, and the
+/// resolution climbs straight back into the threshold. Measured on a live
+/// session that was a resolution change every ten seconds, each one a keyframe
+/// and a decoder restart.
+pub const DEGRADE_MARGIN: f64 = 0.75;
+/// How far above the line the budget has to sit before the picture grows back.
+/// Paired with [`DEGRADE_MARGIN`] this leaves a band where nothing moves.
+pub const RECOVER_MARGIN: f64 = 1.35;
+/// No two changes closer together than this, whatever the numbers say: a flap
+/// costs a keyframe, a decoder restart and a visible jump in sharpness.
+pub const MIN_DWELL: Duration = Duration::from_secs(2);
 /// Never shrink below a third: past that, text is gone regardless of bitrate and
 /// the viewer is better off with a smaller frame rate instead.
 pub const MAX_FACTOR: u32 = 3;
@@ -34,6 +47,8 @@ pub struct ScaleAdvisor {
     factor: u32,
     /// A finer factor that has to survive [`RECOVER_HOLD`] before it applies.
     pending: Option<(u32, Instant)>,
+    /// When the factor last changed, so [`MIN_DWELL`] can hold.
+    changed_at: Option<Instant>,
 }
 
 impl Default for ScaleAdvisor {
@@ -44,7 +59,7 @@ impl Default for ScaleAdvisor {
 
 impl ScaleAdvisor {
     pub fn new() -> Self {
-        Self { factor: 1, pending: None }
+        Self { factor: 1, pending: None, changed_at: None }
     }
 
     /// Current factor; 1 means native resolution.
@@ -64,30 +79,51 @@ impl ScaleAdvisor {
             }
             return None;
         }
-        let wanted = factor_for(bitrate_bps, fps, width, height);
-        if wanted == self.factor {
+        // Two thresholds, not one: the picture shrinks only when the budget is
+        // clearly too small and grows back only when it is clearly enough. The
+        // gap between them is what stops the advisor and the rate controller
+        // from chasing each other around a single number.
+        // Asking what the budget would afford if it were worse (degrade) or
+        // better (recover) keeps both thresholds honest: a degrade needs the
+        // budget below `needed(factor) * DEGRADE_MARGIN`, a recovery needs it
+        // above `needed(factor - 1) * RECOVER_MARGIN`, and the two never meet.
+        let shaved = (f64::from(bitrate_bps.max(1)) / DEGRADE_MARGIN) as u32;
+        let padded = (f64::from(bitrate_bps) / RECOVER_MARGIN) as u32;
+        let too_thin = factor_for(shaved, fps, width, height);
+        let comfortable = factor_for(padded, fps, width, height);
+        let settled = self.changed_at.is_none_or(|at| now.duration_since(at) >= MIN_DWELL);
+
+        if too_thin > self.factor {
+            // Degrading: a worse picture beats a stalled one, but never so fast
+            // that two keyframes are spent back to back.
+            self.pending = None;
+            if !settled {
+                return None;
+            }
+            self.factor = too_thin;
+            self.changed_at = Some(now);
+            return Some(too_thin);
+        }
+        if comfortable >= self.factor {
+            // Inside the band (or already at the fine factor): nothing to do.
             self.pending = None;
             return None;
         }
-        if wanted > self.factor {
-            // Degrading: take it now, a worse picture beats a stalled one.
-            self.factor = wanted;
-            self.pending = None;
-            return Some(wanted);
-        }
-        // Recovering: only after the budget has held.
+        // Recovering: only after the budget has held, and only once this
+        // resolution has had its time on screen.
         match self.pending {
-            Some((f, since)) if f == wanted => {
-                if now.duration_since(since) >= RECOVER_HOLD {
-                    self.factor = wanted;
+            Some((f, since)) if f == comfortable => {
+                if now.duration_since(since) >= RECOVER_HOLD && settled {
+                    self.factor = comfortable;
+                    self.changed_at = Some(now);
                     self.pending = None;
-                    Some(wanted)
+                    Some(comfortable)
                 } else {
                     None
                 }
             }
             _ => {
-                self.pending = Some((wanted, now));
+                self.pending = Some((comfortable, now));
                 None
             }
         }
@@ -167,6 +203,65 @@ mod tests {
         advisor.observe(20_000_000, 30, 3024, 1964, t0);
         assert_eq!(advisor.observe(300_000, 10, 3024, 1964, t0 + Duration::from_secs(1)), None);
         assert_eq!(advisor.factor(), MAX_FACTOR);
+    }
+
+    /// The bug this unit exists for: a budget that sits on the threshold used
+    /// to make the advisor and the rate controller trade the resolution back
+    /// and forth about every ten seconds.
+    #[test]
+    fn a_budget_on_the_threshold_settles_instead_of_flapping() {
+        let t0 = Instant::now();
+        let mut advisor = ScaleAdvisor::new();
+        let mut changes = 0;
+        // 1.7 Mbit/s cannot afford native on this screen but comfortably
+        // affords half: exactly the operating point that used to flap.
+        for step in 0..60u32 {
+            let at = t0 + Duration::from_secs(u64::from(step));
+            if advisor.observe(1_700_000, 30, 3024, 1964, at).is_some() {
+                changes += 1;
+            }
+        }
+        assert_eq!(advisor.factor(), 2, "the settled factor for this budget");
+        assert_eq!(changes, 1, "one change, then quiet: saw {changes}");
+    }
+
+    /// A link that is genuinely too small must shrink and stay shrunk: the
+    /// recovery band is not a licence to climb back into a budget that cannot
+    /// carry the picture.
+    #[test]
+    fn a_starved_link_stays_shrunk() {
+        let t0 = Instant::now();
+        let mut advisor = ScaleAdvisor::new();
+        let mut changes = 0;
+        for step in 0..90u32 {
+            let at = t0 + Duration::from_secs(u64::from(step));
+            if advisor.observe(1_000_000, 30, 3024, 1964, at).is_some() {
+                changes += 1;
+            }
+        }
+        assert_eq!(advisor.factor(), MAX_FACTOR, "1 Mbit/s cannot carry this screen at all");
+        assert_eq!(changes, 1, "degrade once and stay: saw {changes}");
+    }
+
+    /// And a budget that really does recover must bring the picture back, once,
+    /// without a bounce.
+    #[test]
+    fn a_recovered_budget_returns_to_native_and_stays() {
+        let t0 = Instant::now();
+        let mut advisor = ScaleAdvisor::new();
+        for step in 0..30u32 {
+            advisor.observe(1_000_000, 30, 3024, 1964, t0 + Duration::from_secs(u64::from(step)));
+        }
+        assert_eq!(advisor.factor(), MAX_FACTOR);
+        let mut changes = 0;
+        for step in 30..120u32 {
+            let at = t0 + Duration::from_secs(u64::from(step));
+            if advisor.observe(20_000_000, 30, 3024, 1964, at).is_some() {
+                changes += 1;
+            }
+        }
+        assert_eq!(advisor.factor(), 1, "a healthy budget gets the native picture back");
+        assert!(changes <= 2, "stepping back up must not bounce: saw {changes} changes");
     }
 
     #[test]

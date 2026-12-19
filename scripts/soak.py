@@ -237,6 +237,7 @@ def main():
     ap.add_argument("--port", type=int, default=8099)
     ap.add_argument("--work-dir", default="/tmp/soak-work")
     ap.add_argument("--die-every", type=float, default=0, help="kill a connecting viewer mid-handshake, every N seconds")
+    ap.add_argument("--choke", default="", help="START:END seconds during which the viewer reports a sick link")
     ap.add_argument("--big-file", type=int, default=0, help="send one file of N bytes mid-run and watch what it does to video")
     ap.add_argument("--force-relay", action="store_true", help="make the viewer take the TCP relay fallback")
     ap.add_argument("--motion", action="store_true", help="keep a window animating so video frames actually flow")
@@ -308,6 +309,11 @@ def main():
     viewer = start_viewer()
     wait_for(viewer, "session", 15)
 
+    choke = None
+    if args.choke:
+        lo, _, hi = args.choke.partition(":")
+        choke = (float(lo), float(hi or 10_000))
+
     started = time.time()
     out_file = open(args.out, "w", newline="")
     writer = None
@@ -325,6 +331,11 @@ def main():
         now = time.time()
         host.drain(0.05)
         viewer.drain(0.05)
+
+        if choke and choke[0] <= now - started <= choke[1]:
+            # A viewer that cannot keep up makes the rate controller back off,
+            # which is how the host's own estimate of the link collapses.
+            viewer.send({"type": "viewer.report", "framesDropped": 4, "decodeQueue": 6})
 
         if now >= next_clipboard:
             pasteboard(f"soak {int(now - started)} {os.urandom(6).hex()}")
